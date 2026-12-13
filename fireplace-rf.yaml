@@ -204,7 +204,7 @@ font:
   - file: "gfonts://Roboto@400"
     id: font_label
     size: 13
-    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-%°:/|()'
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-%°:/|()+'
 
 display:
   - platform: mipi_spi
@@ -312,15 +312,42 @@ display:
       bool wifi_ok = id(wifi_comp).is_connected();
       Color net_col = ha_ok ? id(col_ok) : (wifi_ok ? id(col_flame_min) : id(col_shutdown));
       const char *net_str = ha_ok ? "HA OK" : (wifi_ok ? "WIFI" : "NO NET");
-      it.filled_circle(16, 155, 5, net_col);
-      it.print(28, 148, id(font_label), id(col_white), net_str);
+      it.filled_circle(14, 155, 4, net_col);
+      it.print(24, 148, id(font_label), id(col_white), net_str);
 
       if (vc.receiver_seen) {
-        it.printf(122, 148, id(font_label), id(col_muted), "%.0f dBm", vc.last_ack_rssi);
+        it.printf(82, 148, id(font_label), id(col_muted), "%.0f dBm", vc.last_ack_rssi);
       } else {
-        it.print(122, 148, id(font_label), id(col_muted), "-- dBm");
+        it.print(82, 148, id(font_label), id(col_muted), "-- dBm");
       }
-      it.printf(230, 148, id(font_label), id(col_muted), "CNT 0x%02X", vc.last_cnt);
+      it.printf(148, 148, id(font_label), id(col_muted), "0x%02X", vc.last_cnt);
+
+      // Battery icon + percentage (BQ27220 fuel gauge; '+' indicates charging)
+      const int bat_x = 212, bat_y = 148, bat_w = 24, bat_h = 13;
+      it.rectangle(bat_x, bat_y, bat_w, bat_h, id(col_muted));
+      it.filled_rectangle(bat_x + bat_w, bat_y + 3, 3, bat_h - 6, id(col_muted));
+      if (id(battery_level_sensor).has_state() && !std::isnan(id(battery_level_sensor).state)) {
+        float soc = std::max(0.0f, std::min(100.0f, id(battery_level_sensor).state));
+        bool charging = id(battery_current_sensor).has_state() &&
+                        !std::isnan(id(battery_current_sensor).state) &&
+                        id(battery_current_sensor).state > 0.02f;
+        Color bat_col = charging ? id(col_ok)
+                      : (soc <= 20.0f ? id(col_shutdown)
+                      : (soc <= 40.0f ? id(col_flame_min) : id(col_ok)));
+        int fill = static_cast<int>(std::round((bat_w - 4) * (soc / 100.0f)));
+        if (fill > 0) {
+          it.filled_rectangle(bat_x + 2, bat_y + 2, fill, bat_h - 4, bat_col);
+        }
+        it.printf(bat_x + bat_w + 7, 148, id(font_label), charging ? id(col_ok) : id(col_white),
+                  "%.0f%%%s", soc, charging ? "+" : "");
+      } else {
+        it.print(bat_x + bat_w + 7, 148, id(font_label), id(col_muted), "--%");
+      }
+
+i2c:
+  sda: GPIO8
+  scl: GPIO18
+  scan: true
 
 spi:
   clk_pin: GPIO11
@@ -499,6 +526,28 @@ sensor:
     accuracy_decimals: 0
     entity_category: diagnostic
     update_interval: never
+
+  # LilyGO T-Embed CC1101 internal LiPo battery fuel gauge (BQ27220 on I2C 0x55)
+  - platform: bq27220
+    address: 0x55
+    update_interval: 30s
+    battery_level:
+      id: battery_level_sensor
+      name: "Battery Level"
+      on_value:
+        then:
+          - lambda: |-
+              id(display_dirty) = true;
+    voltage:
+      id: battery_voltage_sensor
+      name: "Battery Voltage"
+    current:
+      id: battery_current_sensor
+      name: "Battery Current"
+      on_value:
+        then:
+          - lambda: |-
+              id(display_dirty) = true;
 
   # LilyGO T-Embed CC1101 rotary wheel (GPIO4/GPIO5): adjusts target flame level in 5% steps
   # and commits a single clean RF command 600 ms after you stop turning.

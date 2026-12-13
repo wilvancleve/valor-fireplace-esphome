@@ -17,7 +17,7 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 - **Bidirectional RF control & confirmation:** Transmits bit-exact 918 MHz Wake-On-Radio frames and immediately switches back to RX (`< 1 ms`) to capture the B6R-RAP receiver's 21–23 ms ACK.
 - **Full native Valor 10 coexistence:** Continuously listens for presses, holds, and periodic beacons from your real Valor 10 handset and updates Home Assistant immediately (`< 5 ms`).
 - **Built-in 1.9" ST7789V status display & local dial controls:**
-  - Live landscape status screen with color-coded state banner (`MAX FLAME`, `BURNING`, `MIN FLAME`, `STANDBY PILOT`, `IGNITING`, `SHUTTING DOWN`, `OFF`), flame level bar, room temperature (`°F`), pilot thermocouple heat, HA/Wi-Fi link indicator, RSSI, and packet counter.
+  - Live landscape status screen with color-coded state banner (`MAX FLAME`, `BURNING`, `MIN FLAME`, `STANDBY PILOT`, `IGNITING`, `SHUTTING DOWN`, `OFF`), flame level bar, room temperature (`°F`), pilot thermocouple heat, HA/Wi-Fi link indicator, RSSI, packet counter, and live battery icon + percentage (green `+` while charging).
   - **Rotary wheel (`GPIO4`/`GPIO5`):** Spin to adjust target flame level in 5% steps with live yellow `SET FLAME` preview; commits a single RF command 600 ms after you stop turning.
   - **Center button (`GPIO0`):** Short press toggles Fireplace On/Off; long press (≥ 1.2 s) triggers a benign `0x09` status poll without changing the flame.
 - **Home Assistant Entities:**
@@ -26,7 +26,7 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
   - `select.flame_preset` — `Off (Pilot Out)`, `Standby Pilot`, `Min Flame`, `Medium Flame`, `Max Flame`.
   - `light.display_backlight` — PWM brightness control for the built-in ST7789V display.
   - Direct buttons: `Max Flame`, `Min Flame`, `Flame Up`, `Flame Down`, `Standby Pilot`, `Turn On`, `Full Off (Extinguish Pilot)`, and diagnostic `Poll Status`.
-  - Live telemetry sensors: `Fireplace State`, `Pilot Lit`, `Thermocouple Heat`, `Handset Room Temperature`, `Handset Setpoint`, `Handset Mode`, `Receiver Signal (dBm)`, `RF Packet Counter`, and `Handset Synced`.
+  - Live telemetry sensors: `Fireplace State`, `Pilot Lit`, `Thermocouple Heat`, `Handset Room Temperature`, `Handset Setpoint`, `Handset Mode`, `Receiver Signal (dBm)`, `RF Packet Counter`, `Handset Synced`, plus internal `Battery Level (%)`, `Battery Voltage (V)`, and `Battery Current (A)` via the onboard BQ27220 fuel gauge.
 
 ---
 
@@ -45,6 +45,7 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 | SPI (`CLK`, `MOSI`, `MISO`) | `GPIO11`, `GPIO9`, `GPIO10` | Shared SPI2 bus (CC1101 + ST7789V) |
 | CC1101 `CS`, `GDO0` | `GPIO12`, `GPIO3` | Packet-mode FIFO interrupt on `GDO0` |
 | ST7789V LCD (`CS`, `DC`, `BL`) | `GPIO41`, `GPIO16`, `GPIO21` | 1.9" 170×320 landscape status display + PWM backlight |
+| I²C (`SDA`, `SCL`) | `GPIO8`, `GPIO18` | Onboard BQ27220 battery fuel gauge (`0x55`) |
 | Rotary Wheel (`A`, `B`) | `GPIO4`, `GPIO5` | Adjusts flame level in 5% steps (600 ms settle debounce) |
 | Rotary Encoder Button | `GPIO0` | Short press toggles On/Off; long press (≥ 1.2 s) polls `0x09` |
 
