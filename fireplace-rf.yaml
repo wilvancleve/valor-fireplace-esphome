@@ -96,6 +96,11 @@ globals:
     type: uint32_t
     restore_value: false
     initial_value: '0'
+  # Prevents RF->HA fan state sync from re-triggering on_state commands
+  - id: syncing_fan
+    type: bool
+    restore_value: false
+    initial_value: 'false'
 
 # --- LilyGO T-Embed CC1101 board housekeeping ---------------------------
 switch:
@@ -120,24 +125,6 @@ switch:
     restore_mode: ALWAYS_ON
     internal: true
 
-  # Main Home Assistant On/Off switch (published immediately on every RF update; never fires on reboot)
-  - platform: template
-    id: fireplace_power
-    name: "Fireplace"
-    icon: mdi:fireplace
-    optimistic: false
-    restore_mode: DISABLED
-    turn_on_action:
-      - lambda: |-
-          valor_rf::controller().cmd_turn_on();
-    turn_off_action:
-      - lambda: |-
-          if (id(off_extinguish_pilot).state) {
-            valor_rf::controller().cmd_full_off();
-          } else {
-            valor_rf::controller().cmd_standby_pilot();
-          }
-
   # Config toggle: choose whether Fireplace OFF walks to Standby Pilot or Full Pilot-Off
   - platform: template
     id: off_extinguish_pilot
@@ -146,6 +133,35 @@ switch:
     icon: mdi:fire-off
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+
+# --- Unified Voice-Friendly Fireplace Entity (On/Off + 10%-100% Speed Slider) ---
+# Exposed as a Home Assistant `fan` (speed_count: 10 -> 10%..100%) so voice assistants
+# (HA Assist, Alexa, Google Home, HomeKit) handle "Turn on/off fireplace" AND
+# "Set fireplace to 50%" in one entity — without being affected by "Turn off all the lights".
+# restore_mode: NO_RESTORE guarantees reboots never transmit actuation commands.
+fan:
+  - platform: template
+    id: fireplace_fan
+    name: "Fireplace"
+    icon: mdi:fireplace
+    speed_count: 10
+    restore_mode: NO_RESTORE
+    on_state:
+      - lambda: |-
+          if (id(syncing_fan)) return;
+          auto &vc = valor_rf::controller();
+          if (!id(fireplace_fan).state) {
+            if (id(off_extinguish_pilot).state) {
+              vc.cmd_full_off();
+            } else {
+              vc.cmd_standby_pilot();
+            }
+          } else {
+            int spd = id(fireplace_fan).speed;
+            float target_pct = (spd <= 0) ? 100.0f : std::max(10.0f, std::min(100.0f, spd * 10.0f));
+            vc.cmd_set_flame_level(target_pct);
+          }
+          id(display_dirty) = true;
 
 # --- Display Backlight (GPIO21 PWM) -------------------------------------
 output:
@@ -274,9 +290,12 @@ display:
       it.filled_rectangle(0, 0, 320, 48, banner);
       it.print(160, 24, id(font_title), banner_fg, TextAlign::CENTER, headline);
 
-      // Left block: Flame Level % + horizontal flame bar (shows live dial preview while turning)
+      // Left block: Flame Level % + horizontal flame bar (shows live dial preview or homing status)
       if (id(dial_active)) {
         it.print(14, 56, id(font_label), id(col_igniting), "SET FLAME");
+        it.printf(14, 72, id(font_value), id(col_igniting), "%.0f%%", pct);
+      } else if (vc.seq_mode == valor_rf::SeqMode::MAX_THEN_WALK_DOWN) {
+        it.print(14, 56, id(font_label), id(col_igniting), "HOMING VIA MAX");
         it.printf(14, 72, id(font_value), id(col_igniting), "%.0f%%", pct);
       } else {
         it.print(14, 56, id(font_label), id(col_muted), "FLAME LEVEL");
@@ -377,13 +396,13 @@ cc1101:
       - lambda: |-
           valor_rf::controller().on_rx_packet(x, freq_offset, rssi, lqi);
 
-# --- Flame Level Slider & Presets ---------------------------------------
+# --- Flame Level Slider (10% Min Flame floor -> 100% Max) & Presets -----
 number:
   - platform: template
     id: flame_level_number
     name: "Flame Level"
     icon: mdi:fire-circle
-    min_value: 0
+    min_value: 10
     max_value: 100
     step: 5
     unit_of_measurement: "%"
@@ -414,9 +433,9 @@ select:
           } else if (x == "Standby Pilot") {
             vc.cmd_standby_pilot();
           } else if (x == "Min Flame") {
-            vc.cmd_set_flame_level(20.0f);
+            vc.cmd_set_flame_level(10.0f);
           } else if (x == "Medium Flame") {
-            vc.cmd_set_flame_level(60.0f);
+            vc.cmd_set_flame_level(50.0f);
           } else if (x == "Max Flame") {
             if (!vc.is_lit() && vc.receiver_seen) {
               vc.cmd_turn_on();
@@ -570,7 +589,7 @@ sensor:
       - lambda: |-
           auto &vc = valor_rf::controller();
           float base = id(dial_active) ? id(dial_target_pct) : vc.flame_level_rounded();
-          float next = (base < 20.0f) ? 20.0f : std::min(100.0f, base + 5.0f);
+          float next = (!id(dial_active) && !vc.estimated_burner_on) ? 10.0f : std::min(100.0f, std::max(10.0f, base + 5.0f));
           id(dial_target_pct) = next;
           id(dial_active) = true;
           id(dial_last_turn_ms) = millis();
@@ -579,7 +598,7 @@ sensor:
       - lambda: |-
           auto &vc = valor_rf::controller();
           float base = id(dial_active) ? id(dial_target_pct) : vc.flame_level_rounded();
-          float next = (base <= 20.0f) ? 0.0f : std::max(0.0f, base - 5.0f);
+          float next = std::max(10.0f, base - 5.0f);
           id(dial_target_pct) = next;
           id(dial_active) = true;
           id(dial_last_turn_ms) = millis();
@@ -631,7 +650,13 @@ binary_sensor:
         then:
           - lambda: |-
               id(dial_active) = false;
-              id(fireplace_power).toggle();
+              if (id(fireplace_fan).state) {
+                id(fireplace_fan).turn_off().perform();
+              } else {
+                auto call = id(fireplace_fan).turn_on();
+                call.set_speed(10);
+                call.perform();
+              }
               id(display_dirty) = true;
       - min_length: 1200ms
         max_length: 10000ms
@@ -662,13 +687,16 @@ interval:
             id(display_dirty) = true;
           }
 
+          bool sync_fan_now = false;
+
           if (vc.level_dirty) {
             vc.level_dirty = false;
             float lvl = vc.flame_level_rounded();
             id(saved_flame_level) = lvl;
             id(saved_state_valid) = true;
             vc.state_restored = true;
-            id(flame_level_number).publish_state(lvl);
+            id(flame_level_number).publish_state(vc.estimated_burner_on ? std::max(10.0f, lvl) : 10.0f);
+            sync_fan_now = true;
             id(display_dirty) = true;
           }
 
@@ -679,14 +707,27 @@ interval:
             id(pilot_lit_sensor).publish_state(vc.is_lit());
             id(fireplace_state_text).publish_state(vc.state_string());
             id(fireplace_preset).publish_state(vc.preset_string());
-
-            // Publish Fireplace main switch state immediately (no 60s polling lag)
-            bool sw_on = false;
-            if (vc.is_lit() || vc.is_igniting()) {
-              sw_on = id(off_extinguish_pilot).state ? true : (vc.estimated_burner_on || vc.is_igniting());
-            }
-            id(fireplace_power).publish_state(sw_on);
+            sync_fan_now = true;
             id(display_dirty) = true;
+          }
+
+          if (sync_fan_now) {
+            // Publish unified Fireplace fan state immediately without re-triggering on_state
+            bool fan_on = false;
+            if (vc.is_lit() || vc.is_igniting()) {
+              fan_on = id(off_extinguish_pilot).state ? true : (vc.estimated_burner_on || vc.is_igniting());
+            }
+            int fan_speed = std::max(1, std::min(10, static_cast<int>(std::round(vc.flame_level_pct / 10.0f))));
+            bool changed = (id(fireplace_fan).state != fan_on) || (fan_on && id(fireplace_fan).speed != fan_speed);
+            if (changed) {
+              id(syncing_fan) = true;
+              id(fireplace_fan).state = fan_on;
+              if (fan_on) {
+                id(fireplace_fan).speed = fan_speed;
+              }
+              id(fireplace_fan).publish_state();
+              id(syncing_fan) = false;
+            }
           }
 
           // Commit rotary-wheel flame target once spinning settles for 600 ms

@@ -46,15 +46,17 @@ static constexpr size_t FIFO_PREAMBLE_LEN = 41;
 static constexpr size_t TX_FRAME_LEN      = FIFO_PREAMBLE_LEN + 22;  // 63 bytes (<= 64-byte CC1101 TX FIFO)
 
 // Calibration constants (derived from Valor G3.5 / Mertik GV60 captures at 61 ms/frame):
-//   0% = Standby Pilot (or Off)
-//  20% = Min Flame (0x16)
-// 100% = Max Flame (0x17)
-// Min <-> Max full travel ~64 frames (~3.9s) -> 1.25% per frame
+//    0% = Standby Pilot (or Off)
+//   10% = Min Flame (0x16)  — lowest level reachable from the HA slider / voice percentage
+//  100% = Max Flame (0x17)
+// Min <-> Max full travel ~64 frames (~3.9s) -> 90% / 64 = 1.40625% per frame
 // Min -> Standby Pilot ~32-38 frames (~2.0-2.3s)
-static constexpr float PCT_PER_FRAME            = 1.25f;
-static constexpr float MIN_FLAME_PCT            = 20.0f;
-static constexpr uint8_t PILOT_WALK_FROM_MIN    = 45;   // ~2.7 s at 61 ms/frame (Min -> Standby Pilot)
-static constexpr uint8_t PILOT_WALK_FULL        = 110;  // ~6.7 s at 61 ms/frame (Max -> Standby Pilot)
+static constexpr float MIN_FLAME_PCT            = 10.0f;
+static constexpr uint8_t MAX_TO_MIN_FRAMES      = 64;
+static constexpr float PCT_PER_FRAME            = (100.0f - MIN_FLAME_PCT) / static_cast<float>(MAX_TO_MIN_FRAMES);
+static constexpr float HOMING_THRESHOLD_PCT     = 20.0f;  // Moves > 20% (or from Pilot) home to Max first
+static constexpr uint8_t PILOT_WALK_FROM_MIN    = 45;     // ~2.7 s at 61 ms/frame (Min -> Standby Pilot)
+static constexpr uint8_t PILOT_WALK_FULL        = 110;    // ~6.7 s at 61 ms/frame (Max -> Standby Pilot)
 
 // Hard wall-clock safety bounds on any single TX burst
 static constexpr uint32_t TX_WATCHDOG_ACK_MS    = 3000;  // stop_on_ack commands (max ~25 x 61 ms = 1.5 s)
@@ -110,6 +112,7 @@ inline void build_tx_frame(const uint8_t payload[14], uint8_t out[TX_FRAME_LEN])
 enum class SeqMode : uint8_t {
   NONE = 0,
   IGNITE_FOLLOW_POLL,  // Polls every 5s after 0x08 (cold ignite or full off); applies pending_target_pct once lit
+  MAX_THEN_WALK_DOWN,  // Sends 0x17 (Max Flame), waits for valve to hit Max end-stop, then walks down to homing_target_pct
   LEVEL_FOLLOW_POLL,   // Single 0x09 status poll 1.5s after a flame height move or Standby Pilot walk -> NONE
 };
 
@@ -170,7 +173,11 @@ class ValorController {
   // Stashed slider target when cmd_set_flame_level() initiates cold ignition (<0 = none)
   float pending_target_pct{-1.0f};
 
-  // Open-loop estimated flame height (0% = Off/Pilot, 20% = Min, 100% = Max)
+  // Max-then-Walk-Down homing state (for moves > HOMING_THRESHOLD_PCT or from Standby Pilot)
+  float homing_target_pct{-1.0f};
+  uint32_t homing_settle_ms{4200};
+
+  // Open-loop estimated flame height (0% = Off/Pilot, 10% = Min, 100% = Max)
   // Updated from BOTH our own TX commands AND overheard native Valor 10 presses/holds.
   float flame_level_pct{0.0f};
   bool estimated_burner_on{false};
@@ -211,7 +218,7 @@ class ValorController {
     if (!receiver_seen) return "Standby Pilot";
     if ((rx_flags & RX_FLAG_LIT) == 0 && op_state != OP_IGNITING) return "Off (Pilot Out)";
     if (!estimated_burner_on) return "Standby Pilot";
-    if (flame_level_pct <= 30.0f) return "Min Flame";
+    if (flame_level_pct <= 20.0f) return "Min Flame";
     if (flame_level_pct >= 85.0f) return "Max Flame";
     return "Medium Flame";
   }
@@ -262,6 +269,12 @@ class ValorController {
       this->handset_dirty = true;
 
       uint8_t cmd = x[2];
+      // Cancel any in-progress homing if the user manually operates the physical Valor 10 handset
+      if (cmd != CMD_POLL && this->seq_mode == SeqMode::MAX_THEN_WALK_DOWN) {
+        this->seq_mode = SeqMode::NONE;
+        this->seq_waiting_tx = false;
+        this->homing_target_pct = -1.0f;
+      }
       if (cmd == CMD_FLAME_MAX) {
         this->pending_target_pct = -1.0f;
         this->overheard_up_streak = 0;
@@ -293,11 +306,11 @@ class ValorController {
         this->last_overheard_down_ms = now;
 
         // Ignore first 2 WoR retry frames, then track continuous step-down.
-        // Only snap early to Standby Pilot on streak >= 26 if the hold began near Min Flame (<=25%);
-        // holding Down from Max Flame (100%) walks smoothly down at ~1.25%/frame instead of jumping to 0%.
+        // Only snap early to Standby Pilot on streak >= 26 if the hold began near Min Flame (<=20%);
+        // holding Down from Max Flame (100%) walks smoothly down at ~1.41%/frame instead of jumping to 0%.
         if (this->overheard_down_streak >= 3) {
           float next_pct = std::max(0.0f, this->flame_level_pct - PCT_PER_FRAME);
-          bool started_near_min = (this->overheard_down_start_pct <= 25.0f);
+          bool started_near_min = (this->overheard_down_start_pct <= MIN_FLAME_PCT + 10.0f);
           bool reached_pilot = (next_pct <= 2.5f) || (started_near_min && this->overheard_down_streak >= 26);
           if (reached_pilot) {
             if (this->estimated_burner_on) {
@@ -322,7 +335,7 @@ class ValorController {
         // Ignore first 2 WoR retry frames, then track continuous step-up
         if (this->overheard_up_streak >= 3) {
           float next_pct = std::min(100.0f, this->flame_level_pct + PCT_PER_FRAME);
-          bool burner_on = this->estimated_burner_on || (this->overheard_up_streak >= 10) || (next_pct >= 12.0f);
+          bool burner_on = this->estimated_burner_on || (this->overheard_up_streak >= 10) || (next_pct >= MIN_FLAME_PCT);
           if (burner_on && next_pct < MIN_FLAME_PCT) {
             next_pct = MIN_FLAME_PCT;
           }
@@ -350,15 +363,17 @@ class ValorController {
         // Hardware confirms pilot & burner are completely OFF
         this->set_flame_level_internal_(0.0f, false);
       } else if ((this->rx_flags & RX_FLAG_LIT) != 0) {
-        if ((this->rx_flags & RX_FLAG_BURNER_CLOSED) != 0 && this->op_state != OP_IGNITING) {
-          // Hardware confirms Pilot Lit + Main Burner Closed (0x4C) -> Standby Pilot (0%)
-          this->set_flame_level_internal_(0.0f, false);
+        if (this->seq_mode == SeqMode::MAX_THEN_WALK_DOWN) {
+          // Keep UI cleanly at target level while homing via Max Flame (0x17)
         } else if (this->last_ack_cmd == CMD_FLAME_MAX) {
           this->set_flame_level_internal_(100.0f, true);
         } else if (this->last_ack_cmd == CMD_FLAME_MIN) {
           this->set_flame_level_internal_(MIN_FLAME_PCT, true);
         } else if (this->last_ack_cmd == CMD_FLAME_UP) {
           this->set_flame_level_internal_(std::max(this->flame_level_pct, MIN_FLAME_PCT), true);
+        } else if ((this->rx_flags & RX_FLAG_BURNER_CLOSED) != 0 && this->op_state != OP_IGNITING) {
+          // Hardware confirms Pilot Lit + Main Burner Closed (0x4C) -> Standby Pilot (0%)
+          this->set_flame_level_internal_(0.0f, false);
         } else if ((this->rx_flags & RX_MASK_MAX_STOP) == RX_MASK_MAX_STOP) {
           // Hardware confirms Lit + Max Flame end-stop (0x4A) -> always self-correct to 100% ON
           this->set_flame_level_internal_(100.0f, true);
@@ -408,6 +423,7 @@ class ValorController {
 
   void cmd_max_flame() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
     this->set_flame_level_internal_(100.0f, true);
@@ -416,6 +432,7 @@ class ValorController {
 
   void cmd_min_flame() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
     this->set_flame_level_internal_(MIN_FLAME_PCT, true);
@@ -424,33 +441,34 @@ class ValorController {
 
   void cmd_flame_up_step() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
     float next_pct = this->estimated_burner_on ? std::min(100.0f, this->flame_level_pct + 10.0f) : MIN_FLAME_PCT;
     this->set_flame_level_internal_(next_pct, true);
-    this->queue_command(CMD_FLAME_UP, 10, false, MODE_MANUAL);
+    this->queue_command(CMD_FLAME_UP, 9, false, MODE_MANUAL);
   }
 
   void cmd_flame_down_step() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
-    float next_pct = std::max(0.0f, this->flame_level_pct - 10.0f);
-    bool burner_on = next_pct > 2.5f;
-    this->set_flame_level_internal_(burner_on ? next_pct : 0.0f, burner_on);
-    this->queue_command(CMD_FLAME_DOWN, 10, false, MODE_MANUAL);
+    float next_pct = std::max(MIN_FLAME_PCT, this->flame_level_pct - 10.0f);
+    this->set_flame_level_internal_(next_pct, true);
+    this->queue_command(CMD_FLAME_DOWN, 9, false, MODE_MANUAL);
   }
 
-  // Set target flame height (0% = Standby Pilot, 20% = Min, 21-94% = proportional step, 95-100% = Max).
-  // If cold OFF, stashes target_pct and applies it once cold ignition confirms lit.
+  // Set target flame height (10% = Min Flame floor, 15-90% = intermediate, 95-100% = Max Flame).
+  // Never walks down to Standby Pilot from a level change — use cmd_standby_pilot() / Off instead.
+  // - If cold OFF: stashes target_pct, cold-ignites (0x08 -> Max Flame), then walks down once lit.
+  // - For moves > HOMING_THRESHOLD_PCT (20%) or starting from Standby Pilot: homes to Max Flame (0x17)
+  //   first so the stepper hits its deterministic mechanical end-stop, then walks cleanly down to target.
+  // - For small nudges (<= 20%) while burning: steps directly with 0x04 / 0x3B (clamped above Min Flame).
   void cmd_set_flame_level(float target_pct) {
-    target_pct = std::max(0.0f, std::min(100.0f, target_pct));
-    ESP_LOGI(TAG, "Setting flame level: %.0f%% -> %.0f%%", this->flame_level_pct, target_pct);
-
-    if (target_pct <= 2.5f) {
-      this->cmd_standby_pilot();
-      return;
-    }
+    target_pct = std::max(MIN_FLAME_PCT, std::min(100.0f, target_pct));
+    ESP_LOGI(TAG, "Setting flame level: %.0f%% -> %.0f%% (burner_on=%s)",
+             this->flame_level_pct, target_pct, this->estimated_burner_on ? "yes" : "no");
 
     // Safety gate: never cold-ignite blind before we have heard the receiver at least once
     if (!this->receiver_seen) {
@@ -459,7 +477,7 @@ class ValorController {
       return;
     }
 
-    // If fireplace is cold OFF, stash requested target and cold-ignite first
+    // If fireplace is cold OFF, stash requested target and cold-ignite first (ignites to Max Flame)
     if (!this->is_lit() && !this->is_igniting()) {
       this->pending_target_pct = (target_pct < 95.0f) ? target_pct : -1.0f;
       if (this->pending_target_pct > 0.0f) {
@@ -470,35 +488,63 @@ class ValorController {
     }
 
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
 
+    // 100% (Max Flame): direct 0x17 shortcut
     if (target_pct >= 95.0f) {
       this->cmd_max_flame();
       return;
     }
 
-    if (target_pct <= MIN_FLAME_PCT && this->estimated_burner_on) {
+    // 10% (Min Flame): direct 0x16 shortcut if already burning; home via Max first if in Standby Pilot
+    if (target_pct <= MIN_FLAME_PCT + 2.5f && this->estimated_burner_on) {
       this->cmd_min_flame();
       return;
     }
 
-    // Intermediate level (or walking up from Standby Pilot)
-    uint8_t cmd = CMD_FLAME_UP;
-    int frames = 0;
-    if (!this->estimated_burner_on) {
-      cmd = CMD_FLAME_UP;
-      float above_min = std::max(0.0f, target_pct - MIN_FLAME_PCT);
-      frames = 34 + static_cast<int>(std::round(above_min / PCT_PER_FRAME));
-    } else {
-      float delta = target_pct - this->flame_level_pct;
-      if (std::fabs(delta) < 3.0f) {
-        this->set_flame_level_internal_(target_pct, true);
-        return;
-      }
-      cmd = (delta > 0.0f) ? CMD_FLAME_UP : CMD_FLAME_DOWN;
-      frames = 2 + static_cast<int>(std::round(std::fabs(delta) / PCT_PER_FRAME));
+    // If hardware already confirms we are sitting at the Max Flame end-stop (0x4A), walk straight down!
+    bool at_max_stop = this->estimated_burner_on && ((this->rx_flags & RX_MASK_MAX_STOP) == RX_MASK_MAX_STOP);
+    if (at_max_stop) {
+      this->walk_down_from_max_(target_pct);
+      return;
     }
 
-    frames = std::max(4, std::min(80, frames));
+    // Big change (> 20%) or starting from Standby Pilot: home to Max Flame (0x17) first, then walk down
+    float delta = target_pct - this->flame_level_pct;
+    bool need_homing = (!this->estimated_burner_on) || (std::fabs(delta) > HOMING_THRESHOLD_PCT);
+    if (need_homing) {
+      if (!this->estimated_burner_on) {
+        this->homing_settle_ms = 6000;  // Standby Pilot -> Max Flame (~2s pilot->min + ~3.9s min->max)
+      } else {
+        float travel_frac = std::max(0.0f, (100.0f - this->flame_level_pct) / (100.0f - MIN_FLAME_PCT));
+        uint32_t est_ms = 800 + static_cast<uint32_t>(std::round(travel_frac * 3900.0f));
+        this->homing_settle_ms = std::max<uint32_t>(1400, std::min<uint32_t>(4700, est_ms));
+      }
+      ESP_LOGI(TAG, "Homing via Max Flame (0x17), wait %lu ms, then walk down to %.0f%%",
+               (unsigned long) this->homing_settle_ms, target_pct);
+      this->homing_target_pct = target_pct;
+      this->seq_mode = SeqMode::MAX_THEN_WALK_DOWN;
+      this->seq_waiting_tx = true;
+      this->set_flame_level_internal_(target_pct, true);
+      this->queue_command(CMD_FLAME_MAX, 25, true, MODE_MANUAL);
+      return;
+    }
+
+    // Small direct nudge (<= 20%) while already burning
+    if (std::fabs(delta) < 3.0f) {
+      this->set_flame_level_internal_(target_pct, true);
+      return;
+    }
+
+    uint8_t cmd = (delta > 0.0f) ? CMD_FLAME_UP : CMD_FLAME_DOWN;
+    int frames = 2 + static_cast<int>(std::round(std::fabs(delta) / PCT_PER_FRAME));
+    if (cmd == CMD_FLAME_DOWN) {
+      // Never allow a direct downward nudge to overshoot past Min Flame into Standby Pilot
+      int max_safe_down = static_cast<int>(std::round(std::max(0.0f, this->flame_level_pct - MIN_FLAME_PCT) / PCT_PER_FRAME));
+      frames = std::min(frames, std::max(4, max_safe_down));
+    }
+    frames = std::max(4, std::min(20, frames));
+
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
     this->set_flame_level_internal_(target_pct, true);
@@ -508,6 +554,7 @@ class ValorController {
   // Walk smoothly down to Standby Pilot by streaming 0x3B (Flame Down) directly — no 0x16 flare-up.
   void cmd_standby_pilot() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     if (!this->is_lit() && this->receiver_seen) {
       ESP_LOGW(TAG, "Fireplace is OFF (pilot not lit); ignoring Standby Pilot request");
       this->set_flame_level_internal_(0.0f, false);
@@ -561,6 +608,7 @@ class ValorController {
   // Requires receiver_seen == true so 0x08 can never accidentally toggle a cold fireplace ON.
   void cmd_full_off() {
     this->pending_target_pct = -1.0f;
+    this->homing_target_pct = -1.0f;
     this->seq_mode = SeqMode::NONE;
     this->seq_waiting_tx = false;
     if (!this->receiver_seen) {
@@ -673,7 +721,16 @@ class ValorController {
     if (this->seq_mode == SeqMode::NONE || this->seq_waiting_tx) return;
     if (static_cast<int32_t>(now - this->seq_deadline_ms) < 0) return;
 
-    if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
+    if (this->seq_mode == SeqMode::MAX_THEN_WALK_DOWN) {
+      float target = this->homing_target_pct;
+      this->homing_target_pct = -1.0f;
+      if (target >= MIN_FLAME_PCT && target < 95.0f) {
+        this->walk_down_from_max_(target);
+      } else {
+        this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
+        this->seq_deadline_ms = now + 1500;
+      }
+    } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
       this->seq_mode = SeqMode::NONE;
       this->queue_command(CMD_POLL, 20, true);
     } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
@@ -682,8 +739,8 @@ class ValorController {
         float target = this->pending_target_pct;
         this->pending_target_pct = -1.0f;
         this->seq_mode = SeqMode::NONE;
-        ESP_LOGI(TAG, "Cold ignition complete -> applying stashed flame target %.0f%%", target);
-        this->cmd_set_flame_level(target);
+        ESP_LOGI(TAG, "Cold ignition complete -> walking down from Max Flame to %.0f%%", target);
+        this->walk_down_from_max_(target);
         return;
       }
 
@@ -699,9 +756,30 @@ class ValorController {
   }
 
  private:
+  // Step cleanly down from the deterministic 100% Max Flame mechanical end-stop.
+  // Bounded strictly to <= MAX_TO_MIN_FRAMES - 4 (60 frames), or 0x16 for 10% Min Flame,
+  // so it can never overshoot past Min Flame into Standby Pilot.
+  void walk_down_from_max_(float target_pct) {
+    target_pct = std::max(MIN_FLAME_PCT, std::min(100.0f, target_pct));
+    if (target_pct <= MIN_FLAME_PCT + 2.5f) {
+      ESP_LOGI(TAG, "Max-stop reached -> dropping cleanly to Min Flame (0x16)");
+      this->cmd_min_flame();
+      return;
+    }
+    int frames = 2 + static_cast<int>(std::round((100.0f - target_pct) / PCT_PER_FRAME));
+    frames = std::max(4, std::min<int>(MAX_TO_MIN_FRAMES - 4, frames));
+    ESP_LOGI(TAG, "Max-stop reached -> walking down %d frames of 0x3B to %.0f%%", frames, target_pct);
+    this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
+    this->seq_waiting_tx = true;
+    this->set_flame_level_internal_(target_pct, true);
+    this->queue_command(CMD_FLAME_DOWN, static_cast<uint8_t>(frames), false, MODE_MANUAL);
+  }
+
   void on_tx_finished_(uint32_t now) {
     this->seq_waiting_tx = false;
-    if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
+    if (this->seq_mode == SeqMode::MAX_THEN_WALK_DOWN) {
+      this->seq_deadline_ms = now + this->homing_settle_ms;
+    } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
       this->seq_deadline_ms = now + 1500;
     } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
       this->seq_deadline_ms = now + 5000;
