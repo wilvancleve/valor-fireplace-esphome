@@ -130,6 +130,7 @@ class ValorController {
   // Overheard native handset hold-streak tracking
   uint8_t overheard_up_streak{0};
   uint8_t overheard_down_streak{0};
+  float overheard_down_start_pct{0.0f};
   uint32_t last_overheard_up_ms{0};
   uint32_t last_overheard_down_ms{0};
 
@@ -289,18 +290,21 @@ class ValorController {
           if (this->overheard_down_streak < 255) this->overheard_down_streak++;
         } else {
           this->overheard_down_streak = 1;
+          this->overheard_down_start_pct = this->flame_level_pct;
         }
         this->last_overheard_down_ms = now;
 
-        // Ignore first 2 WoR retry frames, then track continuous step-down
+        // Ignore first 2 WoR retry frames, then track continuous step-down.
+        // Only snap early to Standby Pilot on streak >= 26 if the hold began near Min Flame (<=25%);
+        // holding Down from Max Flame (100%) walks smoothly down at ~1.25%/frame instead of jumping to 0%.
         if (this->overheard_down_streak >= 3) {
           float next_pct = std::max(0.0f, this->flame_level_pct - PCT_PER_FRAME);
-          // Sustained hold (>=22 frames = ~1.35s) or reaching 0% -> Standby Pilot
-          bool reached_pilot = (this->overheard_down_streak >= 22) || (next_pct <= 2.5f);
+          bool started_near_min = (this->overheard_down_start_pct <= 25.0f);
+          bool reached_pilot = (next_pct <= 2.5f) || (started_near_min && this->overheard_down_streak >= 26);
           if (reached_pilot) {
             if (this->estimated_burner_on) {
-              ESP_LOGI(TAG, "Overheard Valor 10 hold-down (%u frames) -> Standby Pilot",
-                       this->overheard_down_streak);
+              ESP_LOGI(TAG, "Overheard Valor 10 hold-down (%u frames from %.0f%%) -> Standby Pilot",
+                       this->overheard_down_streak, this->overheard_down_start_pct);
             }
             this->set_flame_level_internal_(0.0f, false);
           } else {
