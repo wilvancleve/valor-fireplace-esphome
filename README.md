@@ -1,11 +1,13 @@
-# Valor G3.5 / Valor 10 (Mertik B6R-RAP) — ESPHome CC1101 Controller
+# Valor G3.5 / Valor 10 (B6R-HAT / B6R-RAP) — ESPHome CC1101 Controller
 
-Local, cloud-free Home Assistant control and live telemetry for **Valor G3.5** gas fireplaces using the **Valor 10** (Mertik Maxitrol B6R-HAT / Symax, FCC ID `RTD-B6RHAT`) 918 MHz remote and **B6R-RAP** receiver, built for the **LilyGO T-Embed CC1101** (ESP32-S3) using native **ESPHome** (`2026.11+`).
+Local, cloud-free Home Assistant control and live telemetry for **Valor G3.5** gas fireplaces using the **Valor 10 handset** (Mertik Maxitrol **B6R-HAT**, FCC ID `RTD-B6RHAT`) and **Mertik Maxitrol B6R-RAP receiver** at ~918 MHz, built for the **LilyGO T-Embed CC1101** (ESP32-S3) using native **ESPHome** (`2026.11+`).
 
-The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every button press, hold, and periodic thermostat beacon from your physical Valor 10 remote—keeping your RF packet counter, room temperature, and Home Assistant flame state automatically in sync without breaking the native handset.
+The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every button press, hold, and periodic thermostat beacon from your physical Valor 10 handset—keeping your RF packet counter, room temperature, and Home Assistant flame state automatically in sync without breaking the native handset.
 
 > [!WARNING]
 > **Gas Appliance Safety Notice:** This project controls a gas-burning appliance over RF. Use entirely at your own risk. Never rely on home automation for unattended ignition, keep your physical Valor 10 handset powered and within range so the fireplace's built-in thermostat / communication-loss failsafes remain active, and always test with visual supervision of the burner.
+>
+> **Firmware safety invariants:** The fireplace's mechanical thermocouple flame-failure interlock is completely untouched. `switch.fireplace` uses `restore_mode: DISABLED` so reboots never transmit actuation commands; boot and 60 s background polls only send the benign `0x09` status poll; `0x08` power-toggle commands (cold ignition / full off) are gated on having received at least one confirmed B6R-RAP receiver ACK (`receiver_seen`); and an absolute wall-clock TX watchdog (`3 s` for single commands, `6 s` for streamed holds) prevents any TX burst from ever hanging mid-stream.
 
 ---
 
@@ -26,7 +28,7 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 ## Hardware
 
 - **Board:** [LilyGO T-Embed CC1101](https://lilygo.cc/products/t-embed-cc1101) (ESP32-S3-WROOM-1, 16 MB flash, integrated TI CC1101 sub-GHz transceiver + 868/915 MHz RF switch).
-- **Fireplace:** Tested on a Valor G3.5 with Valor 10 handset (`RTD-B6RHAT`) and Mertik B6R-RAP receiver (~918 MHz North America model). *(European 868 MHz Mertik Symax units may use a similar packet format on a different carrier frequency.)*
+- **Fireplace:** Tested on a Valor G3.5 with **Valor 10 handset** (Mertik Maxitrol **B6R-HAT**, FCC ID `RTD-B6RHAT`) and **Mertik Maxitrol B6R-RAP receiver** (~918 MHz North America model). *(European 868 MHz Mertik Symax units may use a similar packet format on a different carrier frequency.)*
 
 ### LilyGO T-Embed CC1101 Pinout Used
 
@@ -134,17 +136,33 @@ Once connected to Wi-Fi, Home Assistant will auto-discover **`Fireplace RF`** vi
 | `2` | `CMD` | Echoes the command opcode just received |
 | `3` | `TC_HEAT` | Thermocouple / pilot heat reading (`~0x05–0x08` cold OFF, `0x1E` pilot warming, `0x2A–0x30` hot/running) |
 | `4` | `ZERO` | `0x00` |
-| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A` when lit; `0x0A`/`0x0C` when cold OFF); `0x4A` observed at Max Flame end-stop |
+| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A` when lit; `0x0A`/`0x0C` when cold OFF); bit `0x02` = mechanical end-stop (`0x4A` = Lit + Max Flame stop); bit `0x04` observed during valve closing |
 | `6` | `OP_STATE` | `0x00` = Idle, `0x01` = Igniting pilot (sparking), `0x08` = Shutting down to OFF |
 | `7..13` | `TAIL` | `10 05 FC 00 00 00 1B` |
+
+### Counter & Coexistence Notes
+
+- Single commands (`0x09`, `0x16`, `0x17`, `0x08`) use `stop_on_ack` and return to RX after every frame to catch the B6R-RAP's 21–23 ms ACK, keeping counter drift minimal (typically 1–6 frames).
+- On the tested B6R-RAP receiver, both arbitrary post-reboot counters and immediate physical Valor 10 handset presses following a 38-frame Standby Pilot walk were accepted without lag—suggesting `CNT` acts as duplicate-frame suppression rather than a strict forward-only rolling window. On other Mertik firmware revisions, long streamed holds (such as the 38-frame Standby Pilot walk) could temporarily advance the receiver's counter ahead of the physical handset until the handset retries a few frames.
+
+---
+
+## Development & Host Unit Tests
+
+Pure protocol functions (`crc16_cc1101` and `build_tx_frame`) can be verified directly on a desktop host without flashing hardware:
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror tests/test_valor_rf.cpp -o /tmp/test_valor_rf && /tmp/test_valor_rf
+```
 
 ---
 
 ## Repository Contents
 
 - `fireplace-rf.yaml` — Main ESPHome Home Assistant controller configuration.
-- `valor_rf.h` — Reusable C++ protocol implementation (CRC-16, 67-byte Wake-On-Radio TX, continuous RX tracking, non-blocking retry & Standby Pilot state machine).
+- `valor_rf.h` — Reusable C++ protocol implementation (CRC-16, 67-byte Wake-On-Radio TX, continuous RX tracking, non-blocking retry & Standby Pilot state machine, TX safety watchdog).
 - `valor-sniffer.yaml` — Receive-only hardware-synced sniffer for discovering your fireplace address and calibrating frequency offset.
+- `tests/test_valor_rf.cpp` — Host-side C++ unit tests for CRC-16 and 1-bit-shifted TX frame packing.
 - `secrets.yaml.example` — Template for local Wi-Fi, API key, and fireplace pair address.
 
 ---

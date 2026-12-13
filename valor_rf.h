@@ -5,15 +5,18 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#ifndef VALOR_RF_HOST_TEST
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include "esphome/components/cc1101/cc1101.h"
+#endif
 
 namespace valor_rf {
 
 static const char *const TAG = "valor_rf";
 
-// Valor 10 / Mertik B6R-RAP command opcodes (byte[2] of 14-byte payload)
+// Valor 10 (B6R-HAT / RTD-B6RHAT) -> Mertik B6R-RAP command opcodes (byte[2] of 14-byte payload)
 static constexpr uint8_t CMD_FLAME_UP    = 0x04;
 static constexpr uint8_t CMD_POWER_TOG   = 0x08;  // Full OFF when lit; Cold Ignite when OFF
 static constexpr uint8_t CMD_POLL        = 0x09;  // Periodic status / thermostat beacon
@@ -26,16 +29,21 @@ static constexpr uint8_t MODE_MANUAL     = 0x01;
 static constexpr uint8_t MODE_THERMOSTAT = 0x02;
 static constexpr uint8_t MODE_OFF        = 0x10;
 
-// Receiver status flags (byte[5] of 14-byte ACK)
-static constexpr uint8_t RX_FLAG_LIT     = 0x40;  // Pilot / burner lit
-static constexpr uint8_t RX_FLAG_PILOT   = 0x08;  // Low / pilot range
-static constexpr uint8_t RX_FLAG_CLOSING = 0x04;  // Valve closing / closed
-static constexpr uint8_t RX_FLAG_LOW     = 0x02;  // At low / pilot stop
+// Receiver status flags (byte[5] of 14-byte B6R-RAP ACK)
+// Note: bit 0x04 has also been observed during valve closing / cold closed states (0x44, 0x0C).
+static constexpr uint8_t RX_FLAG_LIT       = 0x40;  // Pilot / burner lit
+static constexpr uint8_t RX_FLAG_POST_IGN  = 0x08;  // Set across lit states after ignition
+static constexpr uint8_t RX_FLAG_ENDSTOP   = 0x02;  // Mechanical end-stop reached (e.g. Max Flame = 0x4A)
+static constexpr uint8_t RX_MASK_MAX_STOP  = RX_FLAG_LIT | RX_FLAG_POST_IGN | RX_FLAG_ENDSTOP;
 
-// Receiver operation state (byte[6] of 14-byte ACK)
+// Receiver operation state (byte[6] of 14-byte B6R-RAP ACK)
 static constexpr uint8_t OP_IDLE         = 0x00;
 static constexpr uint8_t OP_IGNITING     = 0x01;
 static constexpr uint8_t OP_SHUTDOWN     = 0x08;
+
+// TX frame layout (63-byte FIFO payload paired with 24B HW preamble + 2B 0xAAAA HW sync)
+static constexpr size_t FIFO_PREAMBLE_LEN = 41;
+static constexpr size_t TX_FRAME_LEN      = FIFO_PREAMBLE_LEN + 22;  // 63 bytes (<= 64-byte CC1101 TX FIFO)
 
 // Calibration constants (derived from Valor G3.5 / Mertik GV60 captures at 61 ms/frame):
 //   0% = Standby Pilot (or Off)
@@ -43,9 +51,13 @@ static constexpr uint8_t OP_SHUTDOWN     = 0x08;
 // 100% = Max Flame (0x17)
 // Min <-> Max full travel ~64 frames (~3.9s) -> 1.25% per frame
 // Min -> Standby Pilot ~32-38 frames (~2.0-2.3s)
-static constexpr float PCT_PER_FRAME      = 1.25f;
-static constexpr float MIN_FLAME_PCT      = 20.0f;
+static constexpr float PCT_PER_FRAME       = 1.25f;
+static constexpr float MIN_FLAME_PCT       = 20.0f;
 static constexpr uint8_t PILOT_WALK_FRAMES = 38;
+
+// Hard wall-clock safety bounds on any single TX burst
+static constexpr uint32_t TX_WATCHDOG_ACK_MS    = 3000;  // stop_on_ack commands (max ~25 x 61 ms = 1.5 s)
+static constexpr uint32_t TX_WATCHDOG_STREAM_MS = 6000;  // streamed holds/slides (max 80 x 61 ms = 4.9 s)
 
 // CC1101 / IBM CRC-16: poly=0x8005, init=0xFFFF, xorout=0x0000, MSB-first
 inline uint16_t crc16_cc1101(const uint8_t *data, size_t len) {
@@ -63,20 +75,51 @@ inline uint16_t crc16_cc1101(const uint8_t *data, size_t len) {
   return crc;
 }
 
+// Pure frame builder (tested on host in tests/test_valor_rf.cpp).
+// Produces the 63-byte CC1101 TX FIFO payload that follows 24B HW preamble (0xAA) + 2B HW sync (0xAAAA):
+//   [41 x 0xAA] + [1-bit '1' || 02 01 01 A8 || 0E || payload[0..13] || CRC16-0x8005 || 7-bit '0']
+// Total unbroken alternating preamble = 67 bytes (16.75 ms), transitioning seamlessly into 02 01 01 A8.
+inline void build_tx_frame(const uint8_t payload[14], uint8_t out[TX_FRAME_LEN]) {
+  uint8_t raw21[21];
+  raw21[0] = 0x02;
+  raw21[1] = 0x01;
+  raw21[2] = 0x01;
+  raw21[3] = 0xA8;
+  raw21[4] = 0x0E;
+  std::memcpy(&raw21[5], payload, 14);
+
+  uint16_t crc = crc16_cc1101(&raw21[4], 15);
+  raw21[19] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+  raw21[20] = static_cast<uint8_t>(crc & 0xFF);
+
+  std::memset(out, 0xAA, FIFO_PREAMBLE_LEN);
+  out[FIFO_PREAMBLE_LEN] = static_cast<uint8_t>(0x80 | (raw21[0] >> 1));
+  for (size_t i = 1; i < 21; i++) {
+    out[FIFO_PREAMBLE_LEN + i] = static_cast<uint8_t>(((raw21[i - 1] & 0x01) << 7) | (raw21[i] >> 1));
+  }
+  out[FIFO_PREAMBLE_LEN + 21] = static_cast<uint8_t>((raw21[20] & 0x01) << 7);
+}
+
+#ifndef VALOR_RF_HOST_TEST
+
+// Multi-step non-blocking sequence state machine:
+//   - While `seq_waiting_tx` is true, the sequence waits for the current TX burst to finish,
+//     at which point `on_tx_finished_()` clears `seq_waiting_tx` and sets `seq_deadline_ms`.
+//   - Once `seq_waiting_tx` is false and `(int32_t)(now - seq_deadline_ms) >= 0`, the next step runs.
 enum class SeqMode : uint8_t {
   NONE = 0,
-  PILOT_STEP1_MIN,     // Sent 0x16 Min Flame, waiting for motor travel
-  PILOT_STEP2_WALK,    // Streaming 38x 0x3B Flame Down to Standby Pilot
-  PILOT_STEP3_POLL,    // Final 0x09 status poll after pilot walk
-  IGNITE_FOLLOW_POLL,  // Periodic poll after cold ignition/shutdown to track state
-  LEVEL_FOLLOW_POLL,   // Single poll 1s after a flame level move
+  PILOT_STEP1_MIN,     // Sent 0x16 Min Flame -> wait 4.5s for valve travel -> PILOT_STEP2_WALK
+  PILOT_STEP2_WALK,    // Streaming 38x 0x3B Flame Down -> wait 1.0s -> PILOT_STEP3_POLL
+  PILOT_STEP3_POLL,    // Final 0x09 status poll -> NONE
+  IGNITE_FOLLOW_POLL,  // Polls every 5s after 0x08 (cold ignite or full off); applies pending_target_pct once lit
+  LEVEL_FOLLOW_POLL,   // Single 0x09 status poll 1.5s after a flame height move -> NONE
 };
 
 class ValorController {
  public:
-  uint16_t address{0x0000};  // Set from substitutions/secrets in YAML (see valor-sniffer.yaml to discover yours)
+  uint16_t address{0x0000};  // Set from secrets.yaml on boot (see valor-sniffer.yaml to discover yours)
 
-  // Tracked state from native handset (continuous RX)
+  // Tracked state from native Valor 10 (B6R-HAT) handset (continuous RX)
   bool handset_synced{false};
   uint8_t last_cnt{0};
   uint16_t temp_raw{2000};     // 20.00 C default until heard
@@ -90,7 +133,7 @@ class ValorController {
   uint32_t last_overheard_up_ms{0};
   uint32_t last_overheard_down_ms{0};
 
-  // Tracked state from B6R-RAP receiver ACKs
+  // Tracked state from Mertik B6R-RAP receiver ACKs
   bool receiver_seen{false};
   uint8_t last_ack_cmd{0};
   uint8_t tc_heat{0};
@@ -116,12 +159,17 @@ class ValorController {
   uint32_t tx_last_start_ms{0};
   uint32_t tx_last_frame_ms{0};
   uint32_t tx_start_ms{0};
+  uint32_t tx_deadline_ms{0};  // Absolute wall-clock safety cap on tx_active
   bool tx_last_acked{false};
 
-  // High-level multi-step sequence state
+  // High-level multi-step sequence state (explicit wait-for-TX vs deadline)
   SeqMode seq_mode{SeqMode::NONE};
-  uint32_t seq_timer_ms{0};
+  bool seq_waiting_tx{false};
+  uint32_t seq_deadline_ms{0};
   uint8_t seq_polls_left{0};
+
+  // Stashed slider target when cmd_set_flame_level() initiates cold ignition (<0 = none)
+  float pending_target_pct{-1.0f};
 
   // Open-loop estimated flame height (0% = Off/Pilot, 20% = Min, 100% = Max)
   // Updated from BOTH our own TX commands AND overheard native Valor 10 presses/holds.
@@ -179,7 +227,7 @@ class ValorController {
     }
   }
 
-  // Configure CC1101 for high-sensitivity RX (no relative CS gating; PKTLEN capped at 16)
+  // Configure CC1101 for high-sensitivity RX (no relative CS gating; hardware max length capped at 16).
   void configure_rx_registers(esphome::cc1101::CC1101Component *radio) {
     radio->set_idle();
     radio->set_num_preamble(2);
@@ -188,6 +236,10 @@ class ValorController {
     radio->set_sync1(0x01);
     radio->set_sync0(0xA8);
     radio->set_crc_enable(true);
+    // Intentional register ordering for ESPHome's CC1101Component:
+    // set_packet_length(0) switches LENGTH_CONFIG to VARIABLE without modifying PKTLEN (which was
+    // left at 63 after TX). Writing 16 first sets PKTLEN=16, then 0 switches to VARIABLE so the
+    // CC1101 hardware rejects any noise burst claiming a length > 16 bytes.
     radio->set_packet_length(16);
     radio->set_packet_length(0);
     radio->begin_rx();
@@ -201,7 +253,7 @@ class ValorController {
 
     uint32_t now = millis();
     if (x[3] == 0x00) {
-      // --- Overheard Native Valor 10 Handset -> Receiver frame ---
+      // --- Overheard Native Valor 10 (B6R-HAT) Handset -> Receiver frame ---
       this->handset_synced = true;
       this->last_cnt = x[4];
       this->temp_raw = static_cast<uint16_t>(x[6]) | (static_cast<uint16_t>(x[7]) << 8);
@@ -212,24 +264,26 @@ class ValorController {
 
       uint8_t cmd = x[2];
       if (cmd == CMD_FLAME_MAX) {
+        this->pending_target_pct = -1.0f;
         this->overheard_up_streak = 0;
         this->overheard_down_streak = 0;
         this->set_flame_level_internal_(100.0f, true);
       } else if (cmd == CMD_FLAME_MIN) {
+        this->pending_target_pct = -1.0f;
         this->overheard_up_streak = 0;
         this->overheard_down_streak = 0;
         this->set_flame_level_internal_(MIN_FLAME_PCT, true);
       } else if (cmd == CMD_POWER_TOG) {
+        this->pending_target_pct = -1.0f;
         this->overheard_up_streak = 0;
         this->overheard_down_streak = 0;
         if (x[10] == MODE_OFF) {
-          // Cold ignition from native handset
           this->set_flame_level_internal_(100.0f, true);
         } else {
-          // Full Off from native handset
           this->set_flame_level_internal_(0.0f, false);
         }
       } else if (cmd == CMD_FLAME_DOWN) {
+        this->pending_target_pct = -1.0f;
         this->overheard_up_streak = 0;
         if (now - this->last_overheard_down_ms < 250) {
           if (this->overheard_down_streak < 255) this->overheard_down_streak++;
@@ -254,6 +308,7 @@ class ValorController {
           }
         }
       } else if (cmd == CMD_FLAME_UP) {
+        this->pending_target_pct = -1.0f;
         this->overheard_down_streak = 0;
         if (now - this->last_overheard_up_ms < 250) {
           if (this->overheard_up_streak < 255) this->overheard_up_streak++;
@@ -265,7 +320,6 @@ class ValorController {
         // Ignore first 2 WoR retry frames, then track continuous step-up
         if (this->overheard_up_streak >= 3) {
           float next_pct = std::min(100.0f, this->flame_level_pct + PCT_PER_FRAME);
-          // Stepping up from Standby Pilot turns main burner on after ~10 frames
           bool burner_on = this->estimated_burner_on || (this->overheard_up_streak >= 10) || (next_pct >= 12.0f);
           if (burner_on && next_pct < MIN_FLAME_PCT) {
             next_pct = MIN_FLAME_PCT;
@@ -277,7 +331,7 @@ class ValorController {
       ESP_LOGI(TAG, "RX HANDSET cmd=0x%02X cnt=0x%02X temp=%.2fC setp=%.2fC mode=0x%02X est=%.0f%% rssi=%.1f",
                x[2], x[4], this->ambient_temp_c(), this->setpoint_c(), x[10], this->flame_level_pct, rssi);
     } else {
-      // --- B6R-RAP Receiver -> Handset ACK frame ---
+      // --- Mertik B6R-RAP Receiver -> Handset ACK frame ---
       bool first_seen = !this->receiver_seen;
       this->receiver_seen = true;
       this->last_ack_cmd = x[2];
@@ -300,8 +354,8 @@ class ValorController {
           this->set_flame_level_internal_(MIN_FLAME_PCT, true);
         } else if (this->last_ack_cmd == CMD_FLAME_UP) {
           this->set_flame_level_internal_(std::max(this->flame_level_pct, MIN_FLAME_PCT), true);
-        } else if (this->rx_flags == 0x4A) {
-          // Hardware confirms Lit + Max Flame stop -> always self-correct to 100% ON
+        } else if ((this->rx_flags & RX_MASK_MAX_STOP) == RX_MASK_MAX_STOP) {
+          // Hardware confirms Lit + Max Flame end-stop -> always self-correct to 100% ON
           this->set_flame_level_internal_(100.0f, true);
         } else if (first_seen && !this->state_restored) {
           // Initial boot with fireplace already lit at non-max height
@@ -319,6 +373,9 @@ class ValorController {
       ESP_LOGW(TAG, "TX busy (cmd=0x%02X), ignoring cmd=0x%02X", this->tx_cmd, cmd);
       return false;
     }
+    uint32_t now = millis();
+    uint32_t watchdog_ms = stop_on_ack ? TX_WATCHDOG_ACK_MS : TX_WATCHDOG_STREAM_MS;
+
     this->tx_active = true;
     this->tx_cmd = cmd;
     this->tx_mode_override = mode_override;
@@ -328,7 +385,8 @@ class ValorController {
     this->tx_ack_seq_start = this->ack_seq;
     this->tx_last_start_ms = 0;
     this->tx_last_frame_ms = 0;
-    this->tx_start_ms = millis();
+    this->tx_start_ms = now;
+    this->tx_deadline_ms = now + watchdog_ms;
     this->tx_last_acked = false;
     ESP_LOGI(TAG, "TX QUEUED cmd=0x%02X (max=%u, stop_on_ack=%s, cnt=0x%02X)",
              cmd, max_attempts, stop_on_ack ? "yes" : "no", this->last_cnt);
@@ -342,37 +400,42 @@ class ValorController {
   }
 
   void cmd_max_flame() {
+    this->pending_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     this->set_flame_level_internal_(100.0f, true);
     this->queue_command(CMD_FLAME_MAX, 25, true, MODE_MANUAL);
   }
 
   void cmd_min_flame() {
+    this->pending_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     this->set_flame_level_internal_(MIN_FLAME_PCT, true);
     this->queue_command(CMD_FLAME_MIN, 25, true, MODE_MANUAL);
   }
 
   void cmd_flame_up_step() {
+    this->pending_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     float next_pct = this->estimated_burner_on ? std::min(100.0f, this->flame_level_pct + 10.0f) : MIN_FLAME_PCT;
     this->set_flame_level_internal_(next_pct, true);
     this->queue_command(CMD_FLAME_UP, 10, false, MODE_MANUAL);
   }
 
   void cmd_flame_down_step() {
+    this->pending_target_pct = -1.0f;
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     float next_pct = std::max(0.0f, this->flame_level_pct - 10.0f);
     bool burner_on = next_pct > 2.5f;
     this->set_flame_level_internal_(burner_on ? next_pct : 0.0f, burner_on);
     this->queue_command(CMD_FLAME_DOWN, 10, false, MODE_MANUAL);
   }
 
-  // Set target flame height (0% = Standby Pilot, 20% = Min, 21-94% = proportional step, 95-100% = Max)
+  // Set target flame height (0% = Standby Pilot, 20% = Min, 21-94% = proportional step, 95-100% = Max).
+  // If cold OFF, stashes target_pct and applies it once cold ignition confirms lit.
   void cmd_set_flame_level(float target_pct) {
     target_pct = std::max(0.0f, std::min(100.0f, target_pct));
     ESP_LOGI(TAG, "Setting flame level: %.0f%% -> %.0f%%", this->flame_level_pct, target_pct);
@@ -382,11 +445,24 @@ class ValorController {
       return;
     }
 
-    // If fireplace is cold OFF, ignite it first
-    if (this->receiver_seen && !this->is_lit() && !this->is_igniting()) {
+    // Safety gate: never cold-ignite blind before we have heard the receiver at least once
+    if (!this->receiver_seen) {
+      ESP_LOGW(TAG, "Receiver state unknown; polling status before changing flame level");
+      this->cmd_poll();
+      return;
+    }
+
+    // If fireplace is cold OFF, stash requested target and cold-ignite first
+    if (!this->is_lit() && !this->is_igniting()) {
+      this->pending_target_pct = (target_pct < 95.0f) ? target_pct : -1.0f;
+      if (this->pending_target_pct > 0.0f) {
+        ESP_LOGI(TAG, "Stashing target %.0f%% to apply after cold ignition completes", this->pending_target_pct);
+      }
       this->cmd_turn_on();
       return;
     }
+
+    this->pending_target_pct = -1.0f;
 
     if (target_pct >= 95.0f) {
       this->cmd_max_flame();
@@ -402,7 +478,6 @@ class ValorController {
     uint8_t cmd = CMD_FLAME_UP;
     int frames = 0;
     if (!this->estimated_burner_on) {
-      // Starting from Standby Pilot (0%): ~34 frames to open burner to Min, + 0.8 frames per % above 20%
       cmd = CMD_FLAME_UP;
       float above_min = std::max(0.0f, target_pct - MIN_FLAME_PCT);
       frames = 34 + static_cast<int>(std::round(above_min / PCT_PER_FRAME));
@@ -413,19 +488,19 @@ class ValorController {
         return;
       }
       cmd = (delta > 0.0f) ? CMD_FLAME_UP : CMD_FLAME_DOWN;
-      // Add 2 frames for initial WoR wake-up
       frames = 2 + static_cast<int>(std::round(std::fabs(delta) / PCT_PER_FRAME));
     }
 
     frames = std::max(4, std::min(80, frames));
     this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     this->set_flame_level_internal_(target_pct, true);
     this->queue_command(cmd, static_cast<uint8_t>(frames), false, MODE_MANUAL);
   }
 
   // Non-blocking sequence: Min Flame (0x16) -> wait 4.5s -> 38x Flame Down (0x3B) -> Poll (0x09)
   void cmd_standby_pilot() {
+    this->pending_target_pct = -1.0f;
     if (!this->is_lit() && this->receiver_seen) {
       ESP_LOGW(TAG, "Fireplace is OFF (pilot not lit); ignoring Standby Pilot request");
       this->set_flame_level_internal_(0.0f, false);
@@ -434,28 +509,36 @@ class ValorController {
     ESP_LOGI(TAG, "Starting Standby Pilot sequence (0x16 -> 4.5s -> %ux 0x3B)", PILOT_WALK_FRAMES);
     this->set_flame_level_internal_(0.0f, false);
     this->seq_mode = SeqMode::PILOT_STEP1_MIN;
-    this->seq_timer_ms = 0;
+    this->seq_waiting_tx = true;
     this->queue_command(CMD_FLAME_MIN, 25, true, MODE_MANUAL);
   }
 
   // Safe idempotent Turn ON:
-  // - If cold OFF: sends 0x08 (with mode=0x10) to ignite pilot and polls status while igniting.
+  // - Requires receiver_seen == true so we never fire toggle opcode 0x08 blind before knowing state.
+  // - If cold OFF: sends 0x08 (mode=0x10) to ignite pilot and polls status while igniting.
   // - If already lit (e.g. Standby Pilot or Min): sends 0x17 (Max Flame) to bring burner up.
   void cmd_turn_on() {
+    if (!this->receiver_seen) {
+      ESP_LOGW(TAG, "Refusing cold ignition while receiver state is unknown; polling status first");
+      this->pending_target_pct = -1.0f;
+      this->cmd_poll();
+      return;
+    }
     if (this->is_igniting()) {
       ESP_LOGI(TAG, "Already igniting");
       return;
     }
     if (this->is_shutting_down()) {
       ESP_LOGW(TAG, "Fireplace is currently shutting down (cooldown); wait ~30s before igniting");
+      this->pending_target_pct = -1.0f;
       return;
     }
     if (!this->is_lit()) {
       ESP_LOGI(TAG, "Cold Ignition: sending 0x08 (mode=0x10)");
       this->set_flame_level_internal_(100.0f, true);
       this->seq_mode = SeqMode::IGNITE_FOLLOW_POLL;
-      this->seq_polls_left = 8;
-      this->seq_timer_ms = millis();
+      this->seq_waiting_tx = true;
+      this->seq_polls_left = 10;  // up to ~50s of 5s follow-up polls
       this->queue_command(CMD_POWER_TOG, 25, true, MODE_OFF);
     } else {
       ESP_LOGI(TAG, "Pilot already lit -> raising to Max Flame (0x17)");
@@ -464,9 +547,17 @@ class ValorController {
   }
 
   // Safe idempotent Full OFF (extinguishes pilot too):
+  // Requires receiver_seen == true so 0x08 can never accidentally toggle a cold fireplace ON.
   void cmd_full_off() {
+    this->pending_target_pct = -1.0f;
     this->seq_mode = SeqMode::NONE;
-    if (this->receiver_seen && !this->is_lit() && !this->is_igniting()) {
+    this->seq_waiting_tx = false;
+    if (!this->receiver_seen) {
+      ESP_LOGW(TAG, "Refusing 0x08 Full Off while receiver state is unknown; polling status first");
+      this->cmd_poll();
+      return;
+    }
+    if (!this->is_lit() && !this->is_igniting()) {
       ESP_LOGI(TAG, "Already OFF (pilot out); skipping 0x08 toggle");
       this->set_flame_level_internal_(0.0f, false);
       return;
@@ -474,8 +565,8 @@ class ValorController {
     ESP_LOGI(TAG, "Full Power Off: sending 0x08");
     this->set_flame_level_internal_(0.0f, false);
     this->seq_mode = SeqMode::IGNITE_FOLLOW_POLL;
-    this->seq_polls_left = 8;
-    this->seq_timer_ms = millis();
+    this->seq_waiting_tx = true;
+    this->seq_polls_left = 10;
     this->queue_command(CMD_POWER_TOG, 25, true, MODE_MANUAL);
   }
 
@@ -486,6 +577,16 @@ class ValorController {
     uint32_t now = millis();
 
     if (this->tx_active) {
+      // Absolute wall-clock safety watchdog so tx_active can never strand the radio mid-burst
+      if (static_cast<int32_t>(now - this->tx_deadline_ms) >= 0) {
+        ESP_LOGW(TAG, "TX WATCHDOG tripped for cmd=0x%02X after %lu ms (%u frames); aborting TX",
+                 this->tx_cmd, (unsigned long) (now - this->tx_start_ms), this->tx_attempts_sent);
+        this->tx_active = false;
+        this->configure_rx_registers(radio);
+        this->on_tx_finished_(now);
+        return;
+      }
+
       if (this->ack_seq != this->tx_ack_seq_start && this->last_ack_cmd == this->tx_cmd) {
         if (!this->tx_last_acked) {
           this->tx_last_acked = true;
@@ -557,33 +658,40 @@ class ValorController {
       return;
     }
 
-    // Advance multi-step sequences when TX is idle
+    // Advance multi-step sequences only when TX is idle and any wait deadline has elapsed
+    if (this->seq_mode == SeqMode::NONE || this->seq_waiting_tx) return;
+    if (static_cast<int32_t>(now - this->seq_deadline_ms) < 0) return;
+
     if (this->seq_mode == SeqMode::PILOT_STEP1_MIN) {
-      if (this->seq_timer_ms != 0 && (now - this->seq_timer_ms) >= 4500) {
-        ESP_LOGI(TAG, "Standby Pilot step 2: streaming %ux 0x3B Flame Down", PILOT_WALK_FRAMES);
-        this->seq_mode = SeqMode::PILOT_STEP2_WALK;
-        this->seq_timer_ms = 0;
-        this->queue_command(CMD_FLAME_DOWN, PILOT_WALK_FRAMES, false, MODE_MANUAL);
-      }
+      ESP_LOGI(TAG, "Standby Pilot step 2: streaming %ux 0x3B Flame Down", PILOT_WALK_FRAMES);
+      this->seq_mode = SeqMode::PILOT_STEP2_WALK;
+      this->seq_waiting_tx = true;
+      this->queue_command(CMD_FLAME_DOWN, PILOT_WALK_FRAMES, false, MODE_MANUAL);
     } else if (this->seq_mode == SeqMode::PILOT_STEP2_WALK) {
-      if (this->seq_timer_ms != 0 && (now - this->seq_timer_ms) >= 1000) {
-        ESP_LOGI(TAG, "Standby Pilot step 3: polling status");
-        this->seq_mode = SeqMode::PILOT_STEP3_POLL;
-        this->seq_timer_ms = 0;
-        this->queue_command(CMD_POLL, 25, true, MODE_MANUAL);
-      }
+      ESP_LOGI(TAG, "Standby Pilot step 3: polling status");
+      this->seq_mode = SeqMode::PILOT_STEP3_POLL;
+      this->seq_waiting_tx = true;
+      this->queue_command(CMD_POLL, 25, true, MODE_MANUAL);
     } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
-      if (this->seq_timer_ms != 0 && (now - this->seq_timer_ms) >= 1500) {
-        this->seq_mode = SeqMode::NONE;
-        this->seq_timer_ms = 0;
-        this->queue_command(CMD_POLL, 20, true);
-      }
+      this->seq_mode = SeqMode::NONE;
+      this->queue_command(CMD_POLL, 20, true);
     } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
+      // If a cold-ignition slider target was stashed and the fireplace is now lit & idle, apply it!
+      if (this->pending_target_pct > 0.0f && this->is_lit() && !this->is_igniting()) {
+        float target = this->pending_target_pct;
+        this->pending_target_pct = -1.0f;
+        this->seq_mode = SeqMode::NONE;
+        ESP_LOGI(TAG, "Cold ignition complete -> applying stashed flame target %.0f%%", target);
+        this->cmd_set_flame_level(target);
+        return;
+      }
+
       if (this->seq_polls_left == 0) {
         this->seq_mode = SeqMode::NONE;
-      } else if ((now - this->seq_timer_ms) >= 5000) {
+        this->pending_target_pct = -1.0f;
+      } else {
         this->seq_polls_left--;
-        this->seq_timer_ms = now;
+        this->seq_waiting_tx = true;
         this->queue_command(CMD_POLL, 15, true);
       }
     }
@@ -591,49 +699,38 @@ class ValorController {
 
  private:
   void on_tx_finished_(uint32_t now) {
-    if (this->seq_mode == SeqMode::PILOT_STEP1_MIN ||
-        this->seq_mode == SeqMode::PILOT_STEP2_WALK ||
-        this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
-      this->seq_timer_ms = now;
+    this->seq_waiting_tx = false;
+    if (this->seq_mode == SeqMode::PILOT_STEP1_MIN) {
+      this->seq_deadline_ms = now + 4500;
+    } else if (this->seq_mode == SeqMode::PILOT_STEP2_WALK) {
+      this->seq_deadline_ms = now + 1000;
+    } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
+      this->seq_deadline_ms = now + 1500;
+    } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
+      this->seq_deadline_ms = now + 5000;
     } else if (this->seq_mode == SeqMode::PILOT_STEP3_POLL) {
       this->seq_mode = SeqMode::NONE;
     }
   }
 
   esphome::cc1101::CC1101Error send_raw_frame_(esphome::cc1101::CC1101Component *radio, const uint8_t payload[14]) {
-    static constexpr size_t FIFO_PREAMBLE_LEN = 41;
-    static constexpr size_t FRAME_LEN = FIFO_PREAMBLE_LEN + 22;  // 63 bytes
-
-    uint8_t raw21[21];
-    raw21[0] = 0x02;
-    raw21[1] = 0x01;
-    raw21[2] = 0x01;
-    raw21[3] = 0xA8;
-    raw21[4] = 0x0E;
-    std::memcpy(&raw21[5], payload, 14);
-    uint16_t crc = crc16_cc1101(&raw21[4], 15);
-    raw21[19] = static_cast<uint8_t>((crc >> 8) & 0xFF);
-    raw21[20] = static_cast<uint8_t>(crc & 0xFF);
-
-    uint8_t buf[FRAME_LEN];
-    std::memset(buf, 0xAA, FIFO_PREAMBLE_LEN);
-    buf[FIFO_PREAMBLE_LEN] = static_cast<uint8_t>(0x80 | (raw21[0] >> 1));
-    for (size_t i = 1; i < 21; i++) {
-      buf[FIFO_PREAMBLE_LEN + i] = static_cast<uint8_t>(((raw21[i - 1] & 0x01) << 7) | (raw21[i] >> 1));
-    }
-    buf[FIFO_PREAMBLE_LEN + 21] = static_cast<uint8_t>((raw21[20] & 0x01) << 7);
+    uint8_t buf[TX_FRAME_LEN];
+    build_tx_frame(payload, buf);
 
     radio->set_idle();
-    radio->set_num_preamble(7);
+    radio->set_num_preamble(7);  // 24 bytes of 0xAA HW preamble
     radio->set_sync_mode(esphome::cc1101::SyncMode::SYNC_MODE_16_16);
     radio->set_carrier_sense_above_threshold(true);
     radio->set_sync1(0xAA);
     radio->set_sync0(0xAA);
     radio->set_crc_enable(false);
-    radio->set_packet_length(FRAME_LEN);
+    radio->set_packet_length(TX_FRAME_LEN);
 
-    esphome::cc1101::CC1101Error err = radio->transmit_packet(buf, FRAME_LEN);
+    esphome::cc1101::CC1101Error err = radio->transmit_packet(buf, TX_FRAME_LEN);
 
+    // Intentionally restored after every TX frame (not only at end of burst):
+    // B6R-RAP ACKs arrive 21-23 ms after whichever Wake-On-Radio frame woke it, so RX must be
+    // active during each ~38 ms inter-frame gap to catch the ACK and stop retrying immediately.
     this->configure_rx_registers(radio);
     return err;
   }
@@ -643,5 +740,7 @@ inline ValorController &controller() {
   static ValorController instance;
   return instance;
 }
+
+#endif  // VALOR_RF_HOST_TEST
 
 }  // namespace valor_rf
