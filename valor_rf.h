@@ -30,11 +30,11 @@ static constexpr uint8_t MODE_THERMOSTAT = 0x02;
 static constexpr uint8_t MODE_OFF        = 0x10;
 
 // Receiver status flags (byte[5] of 14-byte B6R-RAP ACK)
-// Note: bit 0x04 has also been observed during valve closing / cold closed states (0x44, 0x0C).
-static constexpr uint8_t RX_FLAG_LIT       = 0x40;  // Pilot / burner lit
-static constexpr uint8_t RX_FLAG_POST_IGN  = 0x08;  // Set across lit states after ignition
-static constexpr uint8_t RX_FLAG_ENDSTOP   = 0x02;  // Mechanical end-stop reached (e.g. Max Flame = 0x4A)
-static constexpr uint8_t RX_MASK_MAX_STOP  = RX_FLAG_LIT | RX_FLAG_POST_IGN | RX_FLAG_ENDSTOP;
+static constexpr uint8_t RX_FLAG_LIT           = 0x40;  // Pilot / burner lit
+static constexpr uint8_t RX_FLAG_POST_IGN      = 0x08;  // Set across lit states after ignition
+static constexpr uint8_t RX_FLAG_BURNER_CLOSED = 0x04;  // Main burner closed (0x4C = Standby Pilot, 0x0C = Cold Off)
+static constexpr uint8_t RX_FLAG_ENDSTOP       = 0x02;  // Mechanical end-stop reached (0x4A = Max Flame)
+static constexpr uint8_t RX_MASK_MAX_STOP      = RX_FLAG_LIT | RX_FLAG_POST_IGN | RX_FLAG_ENDSTOP;
 
 // Receiver operation state (byte[6] of 14-byte B6R-RAP ACK)
 static constexpr uint8_t OP_IDLE         = 0x00;
@@ -51,13 +51,14 @@ static constexpr size_t TX_FRAME_LEN      = FIFO_PREAMBLE_LEN + 22;  // 63 bytes
 // 100% = Max Flame (0x17)
 // Min <-> Max full travel ~64 frames (~3.9s) -> 1.25% per frame
 // Min -> Standby Pilot ~32-38 frames (~2.0-2.3s)
-static constexpr float PCT_PER_FRAME       = 1.25f;
-static constexpr float MIN_FLAME_PCT       = 20.0f;
-static constexpr uint8_t PILOT_WALK_FRAMES = 38;
+static constexpr float PCT_PER_FRAME            = 1.25f;
+static constexpr float MIN_FLAME_PCT            = 20.0f;
+static constexpr uint8_t PILOT_WALK_FROM_MIN    = 45;   // ~2.7 s at 61 ms/frame (Min -> Standby Pilot)
+static constexpr uint8_t PILOT_WALK_FULL        = 110;  // ~6.7 s at 61 ms/frame (Max -> Standby Pilot)
 
 // Hard wall-clock safety bounds on any single TX burst
 static constexpr uint32_t TX_WATCHDOG_ACK_MS    = 3000;  // stop_on_ack commands (max ~25 x 61 ms = 1.5 s)
-static constexpr uint32_t TX_WATCHDOG_STREAM_MS = 6000;  // streamed holds/slides (max 80 x 61 ms = 4.9 s)
+static constexpr uint32_t TX_WATCHDOG_STREAM_MS = 9000;  // streamed holds/walks (max 110 x 61 ms = 6.7 s)
 
 // CC1101 / IBM CRC-16: poly=0x8005, init=0xFFFF, xorout=0x0000, MSB-first
 inline uint16_t crc16_cc1101(const uint8_t *data, size_t len) {
@@ -108,11 +109,8 @@ inline void build_tx_frame(const uint8_t payload[14], uint8_t out[TX_FRAME_LEN])
 //   - Once `seq_waiting_tx` is false and `(int32_t)(now - seq_deadline_ms) >= 0`, the next step runs.
 enum class SeqMode : uint8_t {
   NONE = 0,
-  PILOT_STEP1_MIN,     // Sent 0x16 Min Flame -> wait 4.5s for valve travel -> PILOT_STEP2_WALK
-  PILOT_STEP2_WALK,    // Streaming 38x 0x3B Flame Down -> wait 1.0s -> PILOT_STEP3_POLL
-  PILOT_STEP3_POLL,    // Final 0x09 status poll -> NONE
   IGNITE_FOLLOW_POLL,  // Polls every 5s after 0x08 (cold ignite or full off); applies pending_target_pct once lit
-  LEVEL_FOLLOW_POLL,   // Single 0x09 status poll 1.5s after a flame height move -> NONE
+  LEVEL_FOLLOW_POLL,   // Single 0x09 status poll 1.5s after a flame height move or Standby Pilot walk -> NONE
 };
 
 class ValorController {
@@ -352,17 +350,22 @@ class ValorController {
         // Hardware confirms pilot & burner are completely OFF
         this->set_flame_level_internal_(0.0f, false);
       } else if ((this->rx_flags & RX_FLAG_LIT) != 0) {
-        if (this->last_ack_cmd == CMD_FLAME_MAX) {
+        if ((this->rx_flags & RX_FLAG_BURNER_CLOSED) != 0 && this->op_state != OP_IGNITING) {
+          // Hardware confirms Pilot Lit + Main Burner Closed (0x4C) -> Standby Pilot (0%)
+          this->set_flame_level_internal_(0.0f, false);
+        } else if (this->last_ack_cmd == CMD_FLAME_MAX) {
           this->set_flame_level_internal_(100.0f, true);
-        } else if (this->last_ack_cmd == CMD_FLAME_MIN && this->seq_mode != SeqMode::PILOT_STEP1_MIN) {
+        } else if (this->last_ack_cmd == CMD_FLAME_MIN) {
           this->set_flame_level_internal_(MIN_FLAME_PCT, true);
         } else if (this->last_ack_cmd == CMD_FLAME_UP) {
           this->set_flame_level_internal_(std::max(this->flame_level_pct, MIN_FLAME_PCT), true);
         } else if ((this->rx_flags & RX_MASK_MAX_STOP) == RX_MASK_MAX_STOP) {
-          // Hardware confirms Lit + Max Flame end-stop -> always self-correct to 100% ON
+          // Hardware confirms Lit + Max Flame end-stop (0x4A) -> always self-correct to 100% ON
           this->set_flame_level_internal_(100.0f, true);
+        } else if (!this->estimated_burner_on) {
+          // Hardware confirms Lit + Main Burner Open (0x48/0x40/0x42, bit 0x04 clear) -> at least Min Flame
+          this->set_flame_level_internal_(MIN_FLAME_PCT, true);
         } else if (first_seen && !this->state_restored) {
-          // Initial boot with fireplace already lit at non-max height
           this->set_flame_level_internal_(60.0f, true);
         }
       }
@@ -502,7 +505,7 @@ class ValorController {
     this->queue_command(cmd, static_cast<uint8_t>(frames), false, MODE_MANUAL);
   }
 
-  // Non-blocking sequence: Min Flame (0x16) -> wait 4.5s -> 38x Flame Down (0x3B) -> Poll (0x09)
+  // Walk smoothly down to Standby Pilot by streaming 0x3B (Flame Down) directly — no 0x16 flare-up.
   void cmd_standby_pilot() {
     this->pending_target_pct = -1.0f;
     if (!this->is_lit() && this->receiver_seen) {
@@ -510,11 +513,15 @@ class ValorController {
       this->set_flame_level_internal_(0.0f, false);
       return;
     }
-    ESP_LOGI(TAG, "Starting Standby Pilot sequence (0x16 -> 4.5s -> %ux 0x3B)", PILOT_WALK_FRAMES);
+    uint8_t frames = (this->flame_level_pct <= MIN_FLAME_PCT + 5.0f && this->state_restored)
+                         ? PILOT_WALK_FROM_MIN
+                         : PILOT_WALK_FULL;
+    ESP_LOGI(TAG, "Walking directly to Standby Pilot (%ux 0x3B Flame Down from %.0f%%)",
+             frames, this->flame_level_pct);
     this->set_flame_level_internal_(0.0f, false);
-    this->seq_mode = SeqMode::PILOT_STEP1_MIN;
+    this->seq_mode = SeqMode::LEVEL_FOLLOW_POLL;
     this->seq_waiting_tx = true;
-    this->queue_command(CMD_FLAME_MIN, 25, true, MODE_MANUAL);
+    this->queue_command(CMD_FLAME_DOWN, frames, false, MODE_MANUAL);
   }
 
   // Safe idempotent Turn ON:
@@ -666,17 +673,7 @@ class ValorController {
     if (this->seq_mode == SeqMode::NONE || this->seq_waiting_tx) return;
     if (static_cast<int32_t>(now - this->seq_deadline_ms) < 0) return;
 
-    if (this->seq_mode == SeqMode::PILOT_STEP1_MIN) {
-      ESP_LOGI(TAG, "Standby Pilot step 2: streaming %ux 0x3B Flame Down", PILOT_WALK_FRAMES);
-      this->seq_mode = SeqMode::PILOT_STEP2_WALK;
-      this->seq_waiting_tx = true;
-      this->queue_command(CMD_FLAME_DOWN, PILOT_WALK_FRAMES, false, MODE_MANUAL);
-    } else if (this->seq_mode == SeqMode::PILOT_STEP2_WALK) {
-      ESP_LOGI(TAG, "Standby Pilot step 3: polling status");
-      this->seq_mode = SeqMode::PILOT_STEP3_POLL;
-      this->seq_waiting_tx = true;
-      this->queue_command(CMD_POLL, 25, true, MODE_MANUAL);
-    } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
+    if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
       this->seq_mode = SeqMode::NONE;
       this->queue_command(CMD_POLL, 20, true);
     } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
@@ -704,16 +701,10 @@ class ValorController {
  private:
   void on_tx_finished_(uint32_t now) {
     this->seq_waiting_tx = false;
-    if (this->seq_mode == SeqMode::PILOT_STEP1_MIN) {
-      this->seq_deadline_ms = now + 4500;
-    } else if (this->seq_mode == SeqMode::PILOT_STEP2_WALK) {
-      this->seq_deadline_ms = now + 1000;
-    } else if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
+    if (this->seq_mode == SeqMode::LEVEL_FOLLOW_POLL) {
       this->seq_deadline_ms = now + 1500;
     } else if (this->seq_mode == SeqMode::IGNITE_FOLLOW_POLL) {
       this->seq_deadline_ms = now + 5000;
-    } else if (this->seq_mode == SeqMode::PILOT_STEP3_POLL) {
-      this->seq_mode = SeqMode::NONE;
     }
   }
 

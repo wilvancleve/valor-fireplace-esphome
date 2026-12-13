@@ -42,6 +42,7 @@ logger:
     cc1101: ERROR
 
 api:
+  id: api_server
   encryption:
     key: !secret api_encryption_key
 
@@ -49,6 +50,7 @@ ota:
   - platform: esphome
 
 wifi:
+  id: wifi_comp
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
@@ -73,6 +75,27 @@ globals:
     type: bool
     restore_value: true
     initial_value: 'false'
+  - id: display_dirty
+    type: bool
+    restore_value: false
+    initial_value: 'true'
+  - id: last_display_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # Debounced rotary-wheel target preview (commits 600ms after you stop turning)
+  - id: dial_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: dial_target_pct
+    type: float
+    restore_value: false
+    initial_value: '0.0'
+  - id: dial_last_turn_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
 
 # --- LilyGO T-Embed CC1101 board housekeeping ---------------------------
 switch:
@@ -89,11 +112,6 @@ switch:
   - platform: gpio
     id: rf_sw0
     pin: GPIO48
-    restore_mode: ALWAYS_ON
-    internal: true
-  - platform: gpio
-    id: lcd_cs_idle
-    pin: GPIO41
     restore_mode: ALWAYS_ON
     internal: true
   - platform: gpio
@@ -129,10 +147,180 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
 
+# --- Display Backlight (GPIO21 PWM) -------------------------------------
 output:
-  - platform: gpio
-    id: lcd_backlight
+  - platform: ledc
+    id: lcd_backlight_pwm
     pin: GPIO21
+    frequency: 1000Hz
+
+light:
+  - platform: monochromatic
+    id: lcd_backlight
+    name: "Display Backlight"
+    output: lcd_backlight_pwm
+    icon: mdi:brightness-6
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 250ms
+
+# --- Built-in 1.9" 170x320 ST7789V Status Screen ------------------------
+color:
+  - id: col_bg
+    hex: "0E1117"
+  - id: col_panel
+    hex: "1B2230"
+  - id: col_border
+    hex: "334155"
+  - id: col_white
+    hex: "F8FAFC"
+  - id: col_muted
+    hex: "94A3B8"
+  - id: col_black
+    hex: "0B0F19"
+  - id: col_flame_max
+    hex: "FF5A1F"
+  - id: col_flame_min
+    hex: "F59E0B"
+  - id: col_pilot
+    hex: "2563EB"
+  - id: col_igniting
+    hex: "FACC15"
+  - id: col_shutdown
+    hex: "DC2626"
+  - id: col_off
+    hex: "334155"
+  - id: col_ok
+    hex: "22C55E"
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_title
+    size: 28
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 .-%:/()'
+  - file: "gfonts://Roboto@700"
+    id: font_value
+    size: 26
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-%°:'
+  - file: "gfonts://Roboto@400"
+    id: font_label
+    size: 13
+    glyphs: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-%°:/|()'
+
+display:
+  - platform: mipi_spi
+    id: tft_display
+    model: ST7789V
+    cs_pin: GPIO41
+    dc_pin: GPIO16
+    dimensions:
+      width: 170
+      height: 320
+      offset_width: 35
+    color_order: RGB
+    invert_colors: true
+    rotation: 90
+    data_rate: 40MHz
+    buffer_size: 12.5%
+    update_interval: never
+    lambda: |-
+      auto &vc = valor_rf::controller();
+      const char *st = vc.state_string();
+      float pct = id(dial_active) ? id(dial_target_pct) : vc.flame_level_rounded();
+
+      // Pick color-coded header + accent matching live fireplace state
+      Color banner = id(col_off);
+      Color banner_fg = id(col_white);
+      Color bar_col = id(col_off);
+      const char *headline = "CONNECTING";
+
+      if (!vc.receiver_seen) {
+        banner = id(col_off);
+        headline = "WAITING FOR RF";
+      } else if (strcmp(st, "Max Flame") == 0) {
+        banner = id(col_flame_max);
+        bar_col = id(col_flame_max);
+        headline = "MAX FLAME";
+      } else if (strcmp(st, "Burning") == 0) {
+        banner = id(col_flame_max);
+        bar_col = id(col_flame_max);
+        headline = "BURNING";
+      } else if (strcmp(st, "Min Flame") == 0) {
+        banner = id(col_flame_min);
+        banner_fg = id(col_black);
+        bar_col = id(col_flame_min);
+        headline = "MIN FLAME";
+      } else if (strcmp(st, "Standby Pilot") == 0) {
+        banner = id(col_pilot);
+        bar_col = id(col_pilot);
+        headline = "STANDBY PILOT";
+      } else if (strcmp(st, "Igniting") == 0) {
+        banner = id(col_igniting);
+        banner_fg = id(col_black);
+        bar_col = id(col_igniting);
+        headline = "IGNITING";
+      } else if (strcmp(st, "Shutting Down") == 0) {
+        banner = id(col_shutdown);
+        bar_col = id(col_shutdown);
+        headline = "SHUTTING DOWN";
+      } else {
+        banner = id(col_off);
+        headline = "OFF";
+      }
+
+      // Background
+      it.fill(id(col_bg));
+
+      // Top status banner (320 x 48)
+      it.filled_rectangle(0, 0, 320, 48, banner);
+      it.print(160, 24, id(font_title), banner_fg, TextAlign::CENTER, headline);
+
+      // Left block: Flame Level % + horizontal flame bar (shows live dial preview while turning)
+      if (id(dial_active)) {
+        it.print(14, 56, id(font_label), id(col_igniting), "SET FLAME");
+        it.printf(14, 72, id(font_value), id(col_igniting), "%.0f%%", pct);
+      } else {
+        it.print(14, 56, id(font_label), id(col_muted), "FLAME LEVEL");
+        it.printf(14, 72, id(font_value), id(col_white), "%.0f%%", pct);
+      }
+
+      const int bx = 14, by = 108, bw = 178, bh = 20;
+      it.filled_rectangle(bx, by, bw, bh, id(col_panel));
+      it.rectangle(bx, by, bw, bh, id(col_border));
+      int fill_w = static_cast<int>((bw - 4) * (pct / 100.0f));
+      if (fill_w > 0) {
+        it.filled_rectangle(bx + 2, by + 2, fill_w, bh - 4, bar_col);
+      } else if (vc.is_lit()) {
+        // Subtle blue pilot marker at left edge when in Standby Pilot
+        it.filled_rectangle(bx + 2, by + 2, 10, bh - 4, id(col_pilot));
+      }
+
+      // Right block: Room Temp (°F) & Pilot Thermocouple Heat
+      it.print(210, 56, id(font_label), id(col_muted), "ROOM TEMP");
+      if (vc.handset_synced) {
+        float temp_f = vc.ambient_temp_c() * 9.0f / 5.0f + 32.0f;
+        it.printf(210, 72, id(font_value), id(col_white), "%.1f°F", temp_f);
+      } else {
+        it.print(210, 72, id(font_value), id(col_muted), "--.-°F");
+      }
+
+      it.printf(210, 111, id(font_label), vc.is_lit() ? id(col_ok) : id(col_muted),
+                "PILOT: %s (TC %u)", vc.is_lit() ? "LIT" : "OUT", vc.tc_heat);
+
+      // Bottom diagnostics bar
+      it.line(0, 140, 320, 140, id(col_border));
+      bool ha_ok = id(api_server).is_connected();
+      bool wifi_ok = id(wifi_comp).is_connected();
+      Color net_col = ha_ok ? id(col_ok) : (wifi_ok ? id(col_flame_min) : id(col_shutdown));
+      const char *net_str = ha_ok ? "HA OK" : (wifi_ok ? "WIFI" : "NO NET");
+      it.filled_circle(16, 155, 5, net_col);
+      it.print(28, 148, id(font_label), id(col_white), net_str);
+
+      if (vc.receiver_seen) {
+        it.printf(122, 148, id(font_label), id(col_muted), "%.0f dBm", vc.last_ack_rssi);
+      } else {
+        it.print(122, 148, id(font_label), id(col_muted), "-- dBm");
+      }
+      it.printf(230, 148, id(font_label), id(col_muted), "CNT 0x%02X", vc.last_cnt);
 
 spi:
   clk_pin: GPIO11
@@ -312,6 +500,42 @@ sensor:
     entity_category: diagnostic
     update_interval: never
 
+  # LilyGO T-Embed CC1101 rotary wheel (GPIO4/GPIO5): adjusts target flame level in 5% steps
+  # and commits a single clean RF command 600 ms after you stop turning.
+  - platform: rotary_encoder
+    id: encoder_wheel
+    name: "Encoder Wheel"
+    internal: true
+    pin_a:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+    pin_b:
+      number: GPIO5
+      mode:
+        input: true
+        pullup: true
+    resolution: 2
+    on_clockwise:
+      - lambda: |-
+          auto &vc = valor_rf::controller();
+          float base = id(dial_active) ? id(dial_target_pct) : vc.flame_level_rounded();
+          float next = (base < 20.0f) ? 20.0f : std::min(100.0f, base + 5.0f);
+          id(dial_target_pct) = next;
+          id(dial_active) = true;
+          id(dial_last_turn_ms) = millis();
+          id(display_dirty) = true;
+    on_anticlockwise:
+      - lambda: |-
+          auto &vc = valor_rf::controller();
+          float base = id(dial_active) ? id(dial_target_pct) : vc.flame_level_rounded();
+          float next = (base <= 20.0f) ? 0.0f : std::max(0.0f, base - 5.0f);
+          id(dial_target_pct) = next;
+          id(dial_active) = true;
+          id(dial_last_turn_ms) = millis();
+          id(display_dirty) = true;
+
 text_sensor:
   - platform: template
     id: fireplace_state_text
@@ -338,6 +562,9 @@ binary_sensor:
     name: "Handset Synced"
     entity_category: diagnostic
 
+  # Center rotary encoder button (GPIO0):
+  # - Short press: toggles Fireplace On/Off
+  # - Long press (>= 1.2 s): benign 0x09 status poll without changing flame
   - platform: gpio
     name: "Encoder Button"
     internal: true
@@ -347,9 +574,23 @@ binary_sensor:
       mode:
         input: true
         pullup: true
-    on_press:
-      - lambda: |-
-          valor_rf::controller().cmd_poll();
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      - min_length: 30ms
+        max_length: 1000ms
+        then:
+          - lambda: |-
+              id(dial_active) = false;
+              id(fireplace_power).toggle();
+              id(display_dirty) = true;
+      - min_length: 1200ms
+        max_length: 10000ms
+        then:
+          - lambda: |-
+              id(dial_active) = false;
+              valor_rf::controller().cmd_poll();
+              id(display_dirty) = true;
 
 # --- Loops: 5ms TX/RX engine + immediate HA entity sync + 60s health poll
 interval:
@@ -369,6 +610,7 @@ interval:
               id(handset_mode_text).publish_state(vc.handset_mode_string());
               id(handset_synced_sensor).publish_state(true);
             }
+            id(display_dirty) = true;
           }
 
           if (vc.level_dirty) {
@@ -378,6 +620,7 @@ interval:
             id(saved_state_valid) = true;
             vc.state_restored = true;
             id(flame_level_number).publish_state(lvl);
+            id(display_dirty) = true;
           }
 
           if (vc.receiver_dirty) {
@@ -394,7 +637,31 @@ interval:
               sw_on = id(off_extinguish_pilot).state ? true : (vc.estimated_burner_on || vc.is_igniting());
             }
             id(fireplace_power).publish_state(sw_on);
+            id(display_dirty) = true;
           }
+
+          // Commit rotary-wheel flame target once spinning settles for 600 ms
+          uint32_t now_ms = millis();
+          if (id(dial_active) && !vc.tx_active && (now_ms - id(dial_last_turn_ms) >= 600)) {
+            float target = id(dial_target_pct);
+            id(dial_active) = false;
+            vc.cmd_set_flame_level(target);
+            id(display_dirty) = true;
+          }
+
+          // SPI-safe LCD redraw: only redraw when dirty (debounced 250ms, or 80ms while turning dial) and NEVER mid-TX burst
+          uint32_t min_redraw = id(dial_active) ? 80 : 250;
+          if (id(display_dirty) && !vc.tx_active && (now_ms - id(last_display_ms) >= min_redraw)) {
+            id(display_dirty) = false;
+            id(last_display_ms) = now_ms;
+            id(tft_display).update();
+          }
+
+  # Refresh screen periodically so Wi-Fi/HA status dot stays current
+  - interval: 15s
+    then:
+      - lambda: |-
+          id(display_dirty) = true;
 
   # Gentle background poll if quiet for >55s so HA state stays fresh
   - interval: 60s

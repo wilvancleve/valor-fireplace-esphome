@@ -7,7 +7,7 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 > [!WARNING]
 > **Gas Appliance Safety Notice:** This project controls a gas-burning appliance over RF. Use entirely at your own risk. Never rely on home automation for unattended ignition, keep your physical Valor 10 handset powered and within range so the fireplace's built-in thermostat / communication-loss failsafes remain active, and always test with visual supervision of the burner.
 >
-> **Firmware safety invariants:** The fireplace's mechanical thermocouple flame-failure interlock is completely untouched. `switch.fireplace` uses `restore_mode: DISABLED` so reboots never transmit actuation commands; boot and 60 s background polls only send the benign `0x09` status poll; `0x08` power-toggle commands (cold ignition / full off) are gated on having received at least one confirmed B6R-RAP receiver ACK (`receiver_seen`); and an absolute wall-clock TX watchdog (`3 s` for single commands, `6 s` for streamed holds) prevents any TX burst from ever hanging mid-stream.
+> **Firmware safety invariants:** The fireplace's mechanical thermocouple flame-failure interlock is completely untouched. `switch.fireplace` uses `restore_mode: DISABLED` so reboots never transmit actuation commands; boot and 60 s background polls only send the benign `0x09` status poll; `0x08` power-toggle commands (cold ignition / full off) are gated on having received at least one confirmed B6R-RAP receiver ACK (`receiver_seen`); and an absolute wall-clock TX watchdog (`3 s` for single commands, `9 s` for streamed holds/walks) prevents any TX burst from ever hanging mid-stream.
 
 ---
 
@@ -16,10 +16,15 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 - **Native ESPHome + Home Assistant integration** (encrypted API, OTA updates, zero cloud or hub required).
 - **Bidirectional RF control & confirmation:** Transmits bit-exact 918 MHz Wake-On-Radio frames and immediately switches back to RX (`< 1 ms`) to capture the B6R-RAP receiver's 21–23 ms ACK.
 - **Full native Valor 10 coexistence:** Continuously listens for presses, holds, and periodic beacons from your real Valor 10 handset and updates Home Assistant immediately (`< 5 ms`).
+- **Built-in 1.9" ST7789V status display & local dial controls:**
+  - Live landscape status screen with color-coded state banner (`MAX FLAME`, `BURNING`, `MIN FLAME`, `STANDBY PILOT`, `IGNITING`, `SHUTTING DOWN`, `OFF`), flame level bar, room temperature (`°F`), pilot thermocouple heat, HA/Wi-Fi link indicator, RSSI, and packet counter.
+  - **Rotary wheel (`GPIO4`/`GPIO5`):** Spin to adjust target flame level in 5% steps with live yellow `SET FLAME` preview; commits a single RF command 600 ms after you stop turning.
+  - **Center button (`GPIO0`):** Short press toggles Fireplace On/Off; long press (≥ 1.2 s) triggers a benign `0x09` status poll without changing the flame.
 - **Home Assistant Entities:**
-  - `switch.fireplace` — Main On/Off (On cold-ignites or raises to Max Flame; Off walks to Standby Pilot by default, or extinguishes the pilot when `Turn Off Extinguishes Pilot` is enabled; `restore_mode: DISABLED` so reboots never fire unintended commands).
-  - `number.flame_level` — `0–100%` slider (`0%` = Standby Pilot, `20%` = Min Flame, `25–90%` = proportional valve stepping, `100%` = Max Flame), synced with both HA controls and overheard Valor 10 holds/taps.
+  - `switch.fireplace` — Main On/Off (On cold-ignites or raises to Max Flame; Off walks directly to Standby Pilot by default, or extinguishes the pilot when `Turn Off Extinguishes Pilot` is enabled; `restore_mode: DISABLED` so reboots never fire unintended commands).
+  - `number.flame_level` — `0–100%` slider (`0%` = Standby Pilot, `20%` = Min Flame, `25–90%` = proportional valve stepping, `100%` = Max Flame), synced with HA controls, the rotary wheel, receiver `FLAGS`, and overheard Valor 10 holds/taps.
   - `select.flame_preset` — `Off (Pilot Out)`, `Standby Pilot`, `Min Flame`, `Medium Flame`, `Max Flame`.
+  - `light.display_backlight` — PWM brightness control for the built-in ST7789V display.
   - Direct buttons: `Max Flame`, `Min Flame`, `Flame Up`, `Flame Down`, `Standby Pilot`, `Turn On`, `Full Off (Extinguish Pilot)`, and diagnostic `Poll Status`.
   - Live telemetry sensors: `Fireplace State`, `Pilot Lit`, `Thermocouple Heat`, `Handset Room Temperature`, `Handset Setpoint`, `Handset Mode`, `Receiver Signal (dBm)`, `RF Packet Counter`, and `Handset Synced`.
 
@@ -36,10 +41,12 @@ The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every
 |---|---|---|
 | Peripheral Power Enable | `GPIO15` | Held `HIGH` (`ALWAYS_ON`) |
 | RF Switch (`SW1`, `SW0`) | `GPIO47=0`, `GPIO48=1` | Selects 868/915 MHz path |
-| LCD / SD Card CS | `GPIO41`, `GPIO13` | Held `HIGH` to keep SPI bus free |
-| SPI (`CLK`, `MOSI`, `MISO`) | `GPIO11`, `GPIO9`, `GPIO10` | Shared SPI2 bus |
+| SD Card CS | `GPIO13` | Held `HIGH` to keep SPI bus free |
+| SPI (`CLK`, `MOSI`, `MISO`) | `GPIO11`, `GPIO9`, `GPIO10` | Shared SPI2 bus (CC1101 + ST7789V) |
 | CC1101 `CS`, `GDO0` | `GPIO12`, `GPIO3` | Packet-mode FIFO interrupt on `GDO0` |
-| Rotary Encoder Button | `GPIO0` | Triggers a benign `0x09` status poll |
+| ST7789V LCD (`CS`, `DC`, `BL`) | `GPIO41`, `GPIO16`, `GPIO21` | 1.9" 170×320 landscape status display + PWM backlight |
+| Rotary Wheel (`A`, `B`) | `GPIO4`, `GPIO5` | Adjusts flame level in 5% steps (600 ms settle debounce) |
+| Rotary Encoder Button | `GPIO0` | Short press toggles On/Off; long press (≥ 1.2 s) polls `0x09` |
 
 ---
 
@@ -136,14 +143,14 @@ Once connected to Wi-Fi, Home Assistant will auto-discover **`Fireplace RF`** vi
 | `2` | `CMD` | Echoes the command opcode just received |
 | `3` | `TC_HEAT` | Thermocouple / pilot heat reading (`~0x05–0x08` cold OFF, `0x1E` pilot warming, `0x2A–0x30` hot/running) |
 | `4` | `ZERO` | `0x00` |
-| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A` when lit; `0x0A`/`0x0C` when cold OFF); bit `0x02` = mechanical end-stop (`0x4A` = Lit + Max Flame stop); bit `0x04` observed during valve closing |
+| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A`/`0x4C` when lit; `0x0A`/`0x0C` when cold OFF); bit `0x04` = Main burner closed (`0x4C` = Standby Pilot, `0x0C` = Cold OFF, `0x44` = Shutting Down; clear on `0x48`/`0x4A` when burning); bit `0x02` = mechanical end-stop (`0x4A` = Lit + Max Flame stop) |
 | `6` | `OP_STATE` | `0x00` = Idle, `0x01` = Igniting pilot (sparking), `0x08` = Shutting down to OFF |
 | `7..13` | `TAIL` | `10 05 FC 00 00 00 1B` |
 
 ### Counter & Coexistence Notes
 
 - Single commands (`0x09`, `0x16`, `0x17`, `0x08`) use `stop_on_ack` and return to RX after every frame to catch the B6R-RAP's 21–23 ms ACK, keeping counter drift minimal (typically 1–6 frames).
-- On the tested B6R-RAP receiver, both arbitrary post-reboot counters and immediate physical Valor 10 handset presses following a 38-frame Standby Pilot walk were accepted without lag—suggesting `CNT` acts as duplicate-frame suppression rather than a strict forward-only rolling window. On other Mertik firmware revisions, long streamed holds (such as the 38-frame Standby Pilot walk) could temporarily advance the receiver's counter ahead of the physical handset until the handset retries a few frames.
+- On the tested B6R-RAP receiver, both arbitrary post-reboot counters and immediate physical Valor 10 handset presses following a streamed Standby Pilot walk (`45` frames of `0x3B` from Min Flame, or `110` from higher) were accepted without lag—suggesting `CNT` acts as duplicate-frame suppression rather than a strict forward-only rolling window. On other Mertik firmware revisions, long streamed holds could temporarily advance the receiver's counter ahead of the physical handset until the handset retries a few frames.
 
 ---
 
