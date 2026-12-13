@@ -1,0 +1,11 @@
+# ESPHome build artifacts
+.esphome/
+
+# Personal credentials and local capture/test files
+secrets.yaml
+capture.log
+serial_logger.py
+valor-tx-test.yaml
+
+# macOS clutter
+.DS_Store

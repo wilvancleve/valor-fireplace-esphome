@@ -1,0 +1,138 @@
+# Phase 1: Receive-only hardware-synced sniffer for Valor 10 / Mertik B6R-RAP
+# Target: LilyGO T-Embed CC1101 (ESP32-S3-WROOM-1, 16MB)
+# Transport: USB-C serial logs only (no Wi-Fi/API required yet)
+
+esphome:
+  name: valor-sniffer
+  friendly_name: Valor RF Sniffer
+
+esp32:
+  variant: esp32s3
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+  hardware_uart: USB_SERIAL_JTAG
+  tx_buffer_size: 2048
+
+globals:
+  - id: marker_num
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+# --- LilyGO T-Embed CC1101 board housekeeping ---------------------------
+# GPIO15 powers peripherals incl. CC1101.
+# GPIO47=0, GPIO48=1 selects the 868/915 MHz RF switch path.
+# Hold LCD (GPIO41) and SD (GPIO13) chip-select pins high to keep them off SPI.
+switch:
+  - platform: gpio
+    id: periph_power
+    pin: GPIO15
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: rf_sw1
+    pin: GPIO47
+    restore_mode: ALWAYS_OFF
+    internal: true
+  - platform: gpio
+    id: rf_sw0
+    pin: GPIO48
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: lcd_cs_idle
+    pin: GPIO41
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: sd_cs_idle
+    pin: GPIO13
+    restore_mode: ALWAYS_ON
+    internal: true
+
+output:
+  - platform: gpio
+    id: lcd_backlight
+    pin: GPIO21
+
+spi:
+  clk_pin: GPIO11
+  mosi_pin: GPIO9
+  miso_pin: GPIO10
+
+# --- CC1101: hardware-synced variable-length packet RX ------------------
+# Valor 10 framing: [0x55 preamble] [02 01 01 A8 sync] [len=0x0E] [payload] [CRC16-0x8005]
+# Locking on sync1=0x01, sync0=0xA8 with packet_length=0 (variable) and crc_enable=true
+# lets the CC1101 handle bit alignment, length, and CRC-16 validation in hardware.
+cc1101:
+  id: radio
+  cs_pin: GPIO12
+  gdo0_pin: GPIO3
+  frequency: 918.0MHz
+  modulation_type: GFSK
+  symbol_rate: 32000
+  fsk_deviation: 38kHz
+  filter_bandwidth: 270kHz
+  output_power: 0
+  packet_mode: true
+  packet_length: 0
+  sync_mode: "16/16"
+  sync1: 0x01
+  sync0: 0xA8
+  carrier_sense_above_threshold: true
+  carrier_sense_rel_thr: "+6dB"
+  crc_enable: true
+  whitening: false
+  on_packet:
+    then:
+      - lambda: |-
+          char hex[3 * 64 + 1];
+          size_t n = x.size() > 64 ? 64 : x.size();
+          for (size_t i = 0; i < n; i++) {
+            sprintf(hex + 3 * i, "%02X ", x[i]);
+          }
+          hex[3 * n] = 0;
+
+          if (n >= 14) {
+            uint16_t addr = (uint16_t(x[0]) << 8) | x[1];
+            uint8_t msg_type = x[2];
+            uint8_t msg_sub = x[3];
+            uint8_t cnt = x[4];
+            if (msg_type == 0x09 && msg_sub == 0x00) {
+              uint16_t raw_temp = uint16_t(x[6]) | (uint16_t(x[7]) << 8);
+              ESP_LOGI("valor",
+                       "t=%lu len=%u rssi=%.1f lqi=%u foff=%.0fHz | BEACON addr=%04X cnt=0x%02X temp?=%.2fC | %s",
+                       (unsigned long) millis(), (unsigned) n, rssi, (unsigned) lqi, freq_offset,
+                       addr, cnt, raw_temp / 100.0f, hex);
+            } else {
+              ESP_LOGI("valor",
+                       "t=%lu len=%u rssi=%.1f lqi=%u foff=%.0fHz | FRAME  addr=%04X type=%02X sub=%02X b4=%02X | %s",
+                       (unsigned long) millis(), (unsigned) n, rssi, (unsigned) lqi, freq_offset,
+                       addr, msg_type, msg_sub, cnt, hex);
+            }
+          } else {
+            ESP_LOGI("valor",
+                     "t=%lu len=%u rssi=%.1f lqi=%u foff=%.0fHz | SHORT  | %s",
+                     (unsigned long) millis(), (unsigned) n, rssi, (unsigned) lqi, freq_offset, hex);
+          }
+
+# Press the rotary encoder button to drop a visual marker into the serial log
+binary_sensor:
+  - platform: gpio
+    name: "Encoder Button"
+    pin:
+      number: GPIO0
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - lambda: |-
+          id(marker_num) += 1;
+          ESP_LOGW("marker", "================ MARKER #%lu (t=%lu ms) ================",
+                   (unsigned long) id(marker_num), (unsigned long) millis());

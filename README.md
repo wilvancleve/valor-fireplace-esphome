@@ -1,0 +1,154 @@
+# Valor G3.5 / Valor 10 (Mertik B6R-RAP) — ESPHome CC1101 Controller
+
+Local, cloud-free Home Assistant control and live telemetry for **Valor G3.5** gas fireplaces using the **Valor 10** (Mertik Maxitrol B6R-HAT / Symax, FCC ID `RTD-B6RHAT`) 918 MHz remote and **B6R-RAP** receiver, built for the **LilyGO T-Embed CC1101** (ESP32-S3) using native **ESPHome** (`2026.11+`).
+
+The CC1101 stays in **continuous hardware-synced RX mode** so it overhears every button press, hold, and periodic thermostat beacon from your physical Valor 10 remote—keeping your RF packet counter, room temperature, and Home Assistant flame state automatically in sync without breaking the native handset.
+
+> [!WARNING]
+> **Gas Appliance Safety Notice:** This project controls a gas-burning appliance over RF. Use entirely at your own risk. Never rely on home automation for unattended ignition, keep your physical Valor 10 handset powered and within range so the fireplace's built-in thermostat / communication-loss failsafes remain active, and always test with visual supervision of the burner.
+
+---
+
+## Features
+
+- **Native ESPHome + Home Assistant integration** (encrypted API, OTA updates, zero cloud or hub required).
+- **Bidirectional RF control & confirmation:** Transmits bit-exact 918 MHz Wake-On-Radio frames and immediately switches back to RX (`< 1 ms`) to capture the B6R-RAP receiver's 21–23 ms ACK.
+- **Full native Valor 10 coexistence:** Continuously listens for presses, holds, and periodic beacons from your real Valor 10 handset and updates Home Assistant immediately (`< 5 ms`).
+- **Home Assistant Entities:**
+  - `switch.fireplace` — Main On/Off (On cold-ignites or raises to Max Flame; Off walks to Standby Pilot by default, or extinguishes the pilot when `Turn Off Extinguishes Pilot` is enabled; `restore_mode: DISABLED` so reboots never fire unintended commands).
+  - `number.flame_level` — `0–100%` slider (`0%` = Standby Pilot, `20%` = Min Flame, `25–90%` = proportional valve stepping, `100%` = Max Flame), synced with both HA controls and overheard Valor 10 holds/taps.
+  - `select.flame_preset` — `Off (Pilot Out)`, `Standby Pilot`, `Min Flame`, `Medium Flame`, `Max Flame`.
+  - Direct buttons: `Max Flame`, `Min Flame`, `Flame Up`, `Flame Down`, `Standby Pilot`, `Turn On`, `Full Off (Extinguish Pilot)`, and diagnostic `Poll Status`.
+  - Live telemetry sensors: `Fireplace State`, `Pilot Lit`, `Thermocouple Heat`, `Handset Room Temperature`, `Handset Setpoint`, `Handset Mode`, `Receiver Signal (dBm)`, `RF Packet Counter`, and `Handset Synced`.
+
+---
+
+## Hardware
+
+- **Board:** [LilyGO T-Embed CC1101](https://lilygo.cc/products/t-embed-cc1101) (ESP32-S3-WROOM-1, 16 MB flash, integrated TI CC1101 sub-GHz transceiver + 868/915 MHz RF switch).
+- **Fireplace:** Tested on a Valor G3.5 with Valor 10 handset (`RTD-B6RHAT`) and Mertik B6R-RAP receiver (~918 MHz North America model). *(European 868 MHz Mertik Symax units may use a similar packet format on a different carrier frequency.)*
+
+### LilyGO T-Embed CC1101 Pinout Used
+
+| Function | GPIO | Notes |
+|---|---|---|
+| Peripheral Power Enable | `GPIO15` | Held `HIGH` (`ALWAYS_ON`) |
+| RF Switch (`SW1`, `SW0`) | `GPIO47=0`, `GPIO48=1` | Selects 868/915 MHz path |
+| LCD / SD Card CS | `GPIO41`, `GPIO13` | Held `HIGH` to keep SPI bus free |
+| SPI (`CLK`, `MOSI`, `MISO`) | `GPIO11`, `GPIO9`, `GPIO10` | Shared SPI2 bus |
+| CC1101 `CS`, `GDO0` | `GPIO12`, `GPIO3` | Packet-mode FIFO interrupt on `GDO0` |
+| Rotary Encoder Button | `GPIO0` | Triggers a benign `0x09` status poll |
+
+---
+
+## Quick Start
+
+### 1. Discover Your Fireplace's 16-Bit Pair Address
+
+Each Valor 10 handset / B6R-RAP receiver pair shares a unique 16-bit address (~65,000 "electronics codes"). You can read yours cleanly with the included receive-only sniffer:
+
+```bash
+esphome run valor-sniffer.yaml --device /dev/cu.usbmodemXXXX
+```
+
+> **Tip (ESP32-S3 bootloader mode):** If your first USB-C flash reports `Wrong boot mode detected`, hold down the center rotary encoder button (`GPIO0`) while plugging in USB-C (or tapping the recessed Reset pinhole), release after 1 second, and run the upload again.
+
+Press Flame Up or Down on your Valor 10 remote (or wait for a periodic beacon). You'll see hardware-CRC-validated lines like:
+
+```text
+[I][valor]: len=14 rssi=-78.0 foff=7935Hz | BEACON addr=ABCD cnt=0x84 temp?=18.50C | AB CD 09 00 84 ...
+[I][valor]: len=14 rssi=-80.0 foff=9521Hz | FRAME  addr=ABCD type=09 sub=2D b4=00 | AB CD 09 2D 00 ...
+```
+
+Note your 4-hex-digit `addr=ABCD` (and optionally check `foff`—if your unit sits slightly higher or lower than `918.008MHz`, adjust `frequency:` in `fireplace-rf.yaml`).
+
+### 2. Configure `secrets.yaml`
+
+Copy the template and fill in your Wi-Fi credentials, ESPHome API key, and your discovered `valor_address`:
+
+```bash
+cp secrets.yaml.example secrets.yaml
+```
+
+Generate a 32-byte base64 API encryption key if you don't already have one:
+
+```bash
+python3 -c "import base64, os; print(base64.b64encode(os.urandom(32)).decode())"
+```
+
+### 3. Flash `fireplace-rf.yaml` & Add to Home Assistant
+
+```bash
+esphome run fireplace-rf.yaml --device /dev/cu.usbmodemXXXX
+```
+
+Once connected to Wi-Fi, Home Assistant will auto-discover **`Fireplace RF`** via the ESPHome integration (or add `fireplace-rf.local` manually with your `api_encryption_key`). After the initial USB-C flash, all future updates can be pushed over Wi-Fi OTA (`esphome run fireplace-rf.yaml`).
+
+---
+
+## Decoded RF Protocol Reference
+
+### Physical & Link Layer
+
+| Parameter | Value |
+|---|---|
+| Carrier Frequency | `918.008 MHz` (918.0 MHz nominal; tested `foff = 0 Hz` against B6R-RAP) |
+| Modulation | GFSK (`32,000 bps`, `38 kHz` deviation) |
+| Wake-On-Radio Preamble | Long alternating `0x55`/`0xAA` run (~16.75–24 ms; `valor_rf.h` sends 67 seamless bytes = `16.75 ms` using 24B HW preamble + 2B `0xAAAA` sync + 41B FIFO `0xAA` + 1-bit-shifted core) |
+| Sync Word | 4 bytes: `02 01 01 A8` (not covered by CRC; RX locks on `sync1=0x01, sync0=0xA8`) |
+| Framing | Variable-length packet mode; length byte `0x0E` (14 payload bytes) |
+| Checksum | Standard TI CC1101 / IBM **CRC-16** (`poly=0x8005`, `init=0xFFFF`, `xorout=0x0000`, MSB-first) over `[0x0E, payload[0..13]]` — no cryptographic MAC |
+| Handshake Cadence | Handset retries every `61–62 ms` (incrementing `cnt` each frame) until the B6R-RAP wakes and replies `~21–23 ms` later |
+
+### Handset → Receiver Frame (`14 bytes`, `byte[3] = 0x00`)
+
+| Offset | Name | Description |
+|---|---|---|
+| `0..1` | `ADDR` | 16-bit pair address (big-endian) |
+| `2` | `CMD` | Command opcode (see table below) |
+| `3` | `DIR` | `0x00` (Handset → Receiver) |
+| `4` | `CNT` | 8-bit wrapping packet counter (`0x00–0xFF`, +1 per TX frame/retry) |
+| `5` | `CONST` | `0x1D` |
+| `6..7` | `TEMP` | Handset ambient temperature, little-endian `uint16` (`°C × 100`, `0.25 °C` steps) |
+| `8..9` | `SETP` | Thermostat setpoint, little-endian `uint16` (`°C × 100`) |
+| `10` | `MODE` | `0x01` = Manual ON, `0x02` = Thermostat ON, `0x10` = Off |
+| `11..13` | `TAIL` | `00 90 FC` |
+
+#### Command Opcodes (`byte[2]`)
+
+| Opcode | Action | Notes |
+|---|---|---|
+| `0x04` | Flame Up (▲) | Single tap until ACK, or continuous `61 ms` stream while held |
+| `0x3B` | Flame Down (▼) | Single tap until ACK, or continuous `61 ms` stream while held (~32–38 frames from Min Flame → Standby Pilot) |
+| `0x17` | Max Flame | Double-click Up shortcut |
+| `0x16` | Min Flame | Double-click Down shortcut |
+| `0x08` | Power Toggle | Full OFF (pilot out) when lit; Cold Ignition when cold OFF (`MODE = 0x10`) |
+| `0x09` | Status / Beacon | Periodic thermostat/status poll (benign; elicits receiver ACK without moving valve) |
+| `0x10` | Pairing | Subtypes `0x01` / `0x07` observed during receiver reset + re-pair |
+
+### Receiver (B6R-RAP) → Handset ACK (`14 bytes`, `~21–23 ms` after RX)
+
+| Offset | Name | Description |
+|---|---|---|
+| `0..1` | `ADDR` | 16-bit pair address |
+| `2` | `CMD` | Echoes the command opcode just received |
+| `3` | `TC_HEAT` | Thermocouple / pilot heat reading (`~0x05–0x08` cold OFF, `0x1E` pilot warming, `0x2A–0x30` hot/running) |
+| `4` | `ZERO` | `0x00` |
+| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A` when lit; `0x0A`/`0x0C` when cold OFF); `0x4A` observed at Max Flame end-stop |
+| `6` | `OP_STATE` | `0x00` = Idle, `0x01` = Igniting pilot (sparking), `0x08` = Shutting down to OFF |
+| `7..13` | `TAIL` | `10 05 FC 00 00 00 1B` |
+
+---
+
+## Repository Contents
+
+- `fireplace-rf.yaml` — Main ESPHome Home Assistant controller configuration.
+- `valor_rf.h` — Reusable C++ protocol implementation (CRC-16, 67-byte Wake-On-Radio TX, continuous RX tracking, non-blocking retry & Standby Pilot state machine).
+- `valor-sniffer.yaml` — Receive-only hardware-synced sniffer for discovering your fireplace address and calibrating frequency offset.
+- `secrets.yaml.example` — Template for local Wi-Fi, API key, and fireplace pair address.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
