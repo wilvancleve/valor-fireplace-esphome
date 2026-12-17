@@ -144,7 +144,7 @@ Once connected to Wi-Fi, Home Assistant will auto-discover **`Fireplace RF`** vi
 | `2` | `CMD` | Echoes the command opcode just received |
 | `3` | `TC_HEAT` | Thermocouple / pilot heat reading (`~0x05–0x08` cold OFF, `0x1E` pilot warming, `0x2A–0x30` hot/running) |
 | `4` | `ZERO` | `0x00` |
-| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A`/`0x4C` when lit; `0x0A`/`0x0C` when cold OFF); bit `0x04` = Main burner closed (`0x4C` = Standby Pilot, `0x0C` = Cold OFF, `0x44` = Shutting Down; clear on `0x48`/`0x4A` when burning); bit `0x02` = mechanical end-stop (`0x4A` = Lit + Max Flame stop) |
+| `5` | `FLAGS` | Bit `0x40` = Pilot/Fireplace Lit (`0x40`/`0x42`/`0x48`/`0x4A`/`0x4C` when lit; `0x0A`/`0x0C` when cold OFF); bit `0x04` = Main burner closed (`0x4C` = Standby Pilot, `0x0C` = Cold OFF, `0x44` = Shutting Down; note `0x48` can also appear on Standby Pilot so `0x48` alone does not promote Pilot to burning); bit `0x02` = mechanical end-stop (`0x4A` = Lit + Max Flame stop) |
 | `6` | `OP_STATE` | `0x00` = Idle, `0x01` = Igniting pilot (sparking), `0x08` = Shutting down to OFF |
 | `7..13` | `TAIL` | `10 05 FC 00 00 00 1B` |
 

@@ -32,7 +32,7 @@ static constexpr uint8_t MODE_OFF        = 0x10;
 // Receiver status flags (byte[5] of 14-byte B6R-RAP ACK)
 static constexpr uint8_t RX_FLAG_LIT           = 0x40;  // Pilot / burner lit
 static constexpr uint8_t RX_FLAG_POST_IGN      = 0x08;  // Set across lit states after ignition
-static constexpr uint8_t RX_FLAG_BURNER_CLOSED = 0x04;  // Main burner closed (0x4C = Standby Pilot, 0x0C = Cold Off)
+static constexpr uint8_t RX_FLAG_BURNER_CLOSED = 0x04;  // Definitely closed when set (0x4C = Standby Pilot, 0x0C = Cold Off); note 0x48 (bit clear) can also appear on Standby Pilot
 static constexpr uint8_t RX_FLAG_ENDSTOP       = 0x02;  // Mechanical end-stop reached (0x4A = Max Flame)
 static constexpr uint8_t RX_MASK_MAX_STOP      = RX_FLAG_LIT | RX_FLAG_POST_IGN | RX_FLAG_ENDSTOP;
 
@@ -347,7 +347,6 @@ class ValorController {
                x[2], x[4], this->ambient_temp_c(), this->setpoint_c(), x[10], this->flame_level_pct, rssi);
     } else {
       // --- Mertik B6R-RAP Receiver -> Handset ACK frame ---
-      bool first_seen = !this->receiver_seen;
       this->receiver_seen = true;
       this->last_ack_cmd = x[2];
       this->tc_heat = x[3];
@@ -358,7 +357,9 @@ class ValorController {
       this->ack_seq++;
       this->receiver_dirty = true;
 
-      // Ground-truth cross-checks from receiver hardware flags & echoed command opcode
+      // Ground-truth cross-checks from receiver hardware flags & echoed command opcode.
+      // Note: flags=0x48 (bit 0x04 clear) can be reported on Standby Pilot as well as Min/Mid Flame,
+      // so an ambiguous 0x48 poll reply must NOT promote Standby Pilot into burning.
       if ((this->rx_flags & RX_FLAG_LIT) == 0 && this->op_state != OP_IGNITING) {
         // Hardware confirms pilot & burner are completely OFF
         this->set_flame_level_internal_(0.0f, false);
@@ -377,16 +378,14 @@ class ValorController {
         } else if ((this->rx_flags & RX_MASK_MAX_STOP) == RX_MASK_MAX_STOP) {
           // Hardware confirms Lit + Max Flame end-stop (0x4A) -> always self-correct to 100% ON
           this->set_flame_level_internal_(100.0f, true);
-        } else if (!this->estimated_burner_on) {
-          // Hardware confirms Lit + Main Burner Open (0x48/0x40/0x42, bit 0x04 clear) -> at least Min Flame
-          this->set_flame_level_internal_(MIN_FLAME_PCT, true);
-        } else if (first_seen && !this->state_restored) {
-          this->set_flame_level_internal_(60.0f, true);
         }
       }
 
       ESP_LOGI(TAG, "RX B6R-ACK cmd=0x%02X tc=%u flags=0x%02X op=0x%02X (%s %.0f%%) rssi=%.1f foff=%.0fHz",
                x[2], x[3], x[5], x[6], this->state_string(), this->flame_level_pct, rssi, freq_offset);
+      ESP_LOGI(TAG,
+               "RX B6R-ACK raw: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+               x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13]);
     }
   }
 
